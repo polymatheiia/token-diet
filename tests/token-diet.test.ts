@@ -1,6 +1,7 @@
 import type { UsageUnit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import { packRows } from '../hooks/band'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
 const MIN = 60_000
@@ -293,6 +294,53 @@ test('the band draws on terminal and desktop: projection while fresh, no window 
   expect(await later.find({ type: 'Text', text: /5h/ })).toBeUndefined()
   expect(await later.find({ type: 'Text', text: /95% in/ })).toBeUndefined()
   await later.unmount()
+})
+
+const texts = (rows: ReturnType<typeof packRows>) => rows.map(r => r.map(s => s.text))
+
+test('packRows keeps everything on one row when it fits', async () => {
+  const rows = packRows([{ text: 'ctx 41k/1.0M' }, { text: 'start 33k' }], 100)
+  expect(texts(rows)).toEqual([['ctx 41k/1.0M', '  ·  start 33k']])
+})
+
+test('packRows moves a whole segment to the next row with no leading separator', async () => {
+  const rows = packRows([{ text: 'ctx 41k/1.0M' }, { text: 'start 33k' }, { text: '5h 25% → 15:50 (4h14)' }], 30)
+  expect(texts(rows)).toEqual([['ctx 41k/1.0M', '  ·  start 33k'], ['5h 25% → 15:50 (4h14)']])
+  expect(rows.flat().some(s => s.isCut)).toBe(false)
+})
+
+test('packRows cuts a segment wider than the whole band', async () => {
+  const rows = packRows([{ text: 'wk 52% (pace 57%)', color: 'yellow' }], 10)
+  expect(rows).toEqual([[{ text: 'wk 52% (pace 57%)', color: 'yellow', isCut: true }]])
+})
+
+test('a narrow band wraps by whole segments, and a wide one stays on one row', async ($, on) => {
+  const clock = mock.clock(on, { now: T0 })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('ui.toast', () => ({ value: undefined }))
+  const band = (bodyColumns: number) => ({ plugin: 'token-diet', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns, scroll: { offset: 0, bodyRows: 20 }, view: {} } } as const)
+  await $.session.measure(measure(230_000, 50))
+  await clock.advance(4 * MIN)
+  await $.session.measure(measure(230_000, 62))
+
+  const narrow = await $.ui.mount(band(40))
+  expect(await narrow.find({ type: 'Text', text: /^ctx 230k\/1\.0M$/ })).toBeDefined()
+  const row1 = await narrow.find({ type: 'Box', key: 'row-1' })
+  expect(row1).toBeDefined()
+  expect(row1?.text.startsWith('  ·  ')).toBe(false)
+  for (const t of await narrow.findAll({ type: 'Text' })) expect(t.text.length).toBeLessThanOrEqual(40)
+  await narrow.unmount()
+
+  // Narrower than one segment: that segment is cut at the edge, nothing throws.
+  const tiny = await $.ui.mount(band(10))
+  expect((await tiny.find({ type: 'Text', text: /^ctx 230k/ }))?.props.wrap).toBe('truncate-end')
+  expect(await tiny.find({ type: 'Box', key: 'row-1' })).toBeDefined()
+  await tiny.unmount()
+
+  const wide = await $.ui.mount(band(200))
+  expect(await wide.find({ type: 'Box', key: 'row-0' })).toBeDefined()
+  expect(await wide.find({ type: 'Box', key: 'row-1' })).toBeUndefined()
+  await wide.unmount()
 })
 
 // A config folder in memory: what the plugin wrote, by path.

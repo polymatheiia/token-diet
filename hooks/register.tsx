@@ -4,6 +4,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Limit, Snap } from '../types'
 import { addUsage, isEmpty, parseRows, report } from './usage'
 import type { Row, Spent } from './usage'
+import { packRows } from './band'
+import type { Segment } from './band'
 
 const snapAtom = atom({ plugin: 'token-diet', key: 'snap' } as const, null)
 const notesAtom = atom({ plugin: 'token-diet', key: 'notes' } as const, [])
@@ -697,37 +699,37 @@ export const register: Register = (on, options) => {
     const toReset = five?.resetsAt === undefined ? Infinity : (Date.parse(five.resetsAt) - now) / MIN
     const showEta = eta !== null && now - eta.at <= 10 * MIN && eta.minutes < toReset
 
+    // A segment with no colour is drawn dim.
+    const segments: Segment[] = [{ text: `ctx ${snap.tokens === undefined ? '–' : k(tokens)}/${k(snap.window)}`, color: ctxColor }]
+    if (startTokens > 0) segments.push({ text: `start ${k(startTokens)}`, color: startOver ? 'yellow' : undefined })
+    for (const l of tracked(snap.limits).filter(l => live(l, now))) {
+      // The week is over pace when it would pass 100% before its reset.
+      const pace = l.kind === 'seven_day' ? weekPace(l, now) : null
+      const color = limColor(l.percentUsed) ?? (pace !== null && pace >= 100 ? 'yellow' : undefined)
+      segments.push({
+        text:
+          `${WINDOWS[l.kind]} ${Math.floor(l.percentUsed)}%` +
+          (l.kind === 'five_hour' ? ` → ${hhmm(l.resetsAt)} (${left(l.resetsAt, now)})` : '') +
+          (pace !== null ? ` (pace ${Math.round(pace)}%)` : ''),
+        color,
+      })
+    }
+    if (showEta && eta !== null) {
+      segments.push({ text: `${o.hardLimitPercent}% in ${Math.max(1, Math.round(eta.minutes))}m`, color: eta.minutes <= o.runwayMinutes ? 'red' : 'yellow' })
+    }
+
+    // Whole segments per row: a narrow terminal wraps between segments, not inside each.
     return (
-      <Box>
-        <Text dimColor={ctxColor === undefined} color={ctxColor}>
-          ctx {snap.tokens === undefined ? '–' : k(tokens)}/{k(snap.window)}
-        </Text>
-        {startTokens > 0 ? (
-          <Text dimColor={!startOver} color={startOver ? 'yellow' : undefined}>
-            {'  ·  '}start {k(startTokens)}
-          </Text>
-        ) : null}
-        {tracked(snap.limits)
-          .filter(l => live(l, now))
-          .map(l => {
-            // The week is over pace when it would pass 100% before its reset.
-            const pace = l.kind === 'seven_day' ? weekPace(l, now) : null
-            const color = limColor(l.percentUsed) ?? (pace !== null && pace >= 100 ? 'yellow' : undefined)
-            return (
-              <Text key={l.kind} dimColor={color === undefined} color={color}>
-                {'  ·  '}
-                {WINDOWS[l.kind]} {Math.floor(l.percentUsed)}%
-                {l.kind === 'five_hour' ? ` → ${hhmm(l.resetsAt)} (${left(l.resetsAt, now)})` : ''}
-                {pace !== null ? ` (pace ${Math.round(pace)}%)` : ''}
+      <Box flexDirection="column">
+        {packRows(segments, e.props.bodyColumns).map((row, i) => (
+          <Box key={'row-' + i}>
+            {row.map((s, j) => (
+              <Text key={'seg-' + j} dimColor={s.color === undefined} color={s.color} wrap={s.isCut ? 'truncate-end' : undefined}>
+                {s.text}
               </Text>
-            )
-          })}
-        {showEta && eta !== null ? (
-          <Text color={eta.minutes <= o.runwayMinutes ? 'red' : 'yellow'}>
-            {'  ·  '}
-            {o.hardLimitPercent}% in {Math.max(1, Math.round(eta.minutes))}m
-          </Text>
-        ) : null}
+            ))}
+          </Box>
+        ))}
       </Box>
     )
   })
