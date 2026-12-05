@@ -64,6 +64,13 @@ Remove manual steps that cost the user time or go wrong:
 - **Unverified, checked first by a throwaway spike:** `$.ui.ask` opens from a `session.state` idle
   hook; `$.session.load({ messages: [] })` succeeds right after the dialog closes; `$.command.run`
   runs a plugin skill command with args. If one fails, stop and bring it back to the user.
+- **Spike result (2026-12-05, two live runs):** `$.ui.ask` opens from the idle `session.state` hook;
+  `$.session.load({ messages: [] })` clears (new session id); `$.command.run({ command:
+  'token-diet:handoff', args: 'resume <path>' })` starts the resume, and the fresh conversation read the
+  file and followed it. But a `command.run` ~60 ms after the load was once rejected ("no command named
+  /token-diet:handoff"); ~400 ms after it succeeded. So: retry `command.run` after 300 ms and 1500 ms
+  before falling back. `$.prompt.submit` refuses any text starting with `/` (host check), so it is
+  dropped from the chain: `command.run` (with retries), then `$.prompt.fill` + toast.
 
 ### 2. Slim gets its data
 
