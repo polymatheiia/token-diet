@@ -7,6 +7,7 @@ import type { Row, Spent } from './usage'
 import { packRows } from './band'
 import type { Segment } from './band'
 import { capBlock, formatBreakdown } from './breakdown'
+import { startResume } from './resume'
 
 const snapAtom = atom({ plugin: 'token-diet', key: 'snap' } as const, null)
 const notesAtom = atom({ plugin: 'token-diet', key: 'notes' } as const, [])
@@ -59,6 +60,7 @@ type Options = {
   skillBodyMaxChars: number
   startupWarnTokens: number
   crossSession: boolean
+  resumeOffer: boolean
 }
 
 // A skill text longer than max chars, cut to its first max chars plus one line saying how much went
@@ -371,6 +373,34 @@ async function startupData($: EngineInterface, warnStart: number): Promise<strin
   return capBlock(`[token-diet] Startup data\n\n${await usageReport($, 7, warnStart)}\n\n${body}`)
 }
 
+// Asks whether to clear the conversation and resume from the handoff at `path`, and does it.
+// Resolves true when the person chose to stay (Continue here, Esc, or free text).
+async function offerResume($: EngineInterface, path: string): Promise<boolean> {
+  let answer = ''
+  try {
+    answer = await $.ui.ask(`Handoff written to ${path}. Clear the conversation and resume from it?`, ['Clear and resume', 'Continue here'])
+  } catch {}
+  if (answer !== 'Clear and resume') return true
+  let cleared = false
+  try {
+    cleared = !('skip' in (await $.session.load({ messages: [] })))
+  } catch {}
+  if (!cleared) {
+    $.ui.toast(`Could not clear the conversation: /clear, then /token-diet:handoff resume ${path}`)
+    return false
+  }
+  await startResume(
+    {
+      run: args => $.command.run({ command: 'token-diet:handoff', args }),
+      sleep: ms => $.clock.sleep(ms),
+      fill: async text => (await $.prompt.fill({ text })).isFilled,
+      toast: text => $.ui.toast(text),
+    },
+    path,
+  )
+  return false
+}
+
 export const register: Register = (on, options) => {
   const o = options as unknown as Options
   const keep = (o.keepStrongFor ?? '')
@@ -389,6 +419,13 @@ export const register: Register = (on, options) => {
   // The main loop's last few tool calls, one line each: what a fork cannot see yet.
   const recent: string[] = []
   const naming = (path: string) => (path.includes('<topic>') ? ' (replace <topic> with a 2-4 word slug)' : '')
+  // One-click resume: the handoff this turn wrote, offered when the session goes idle, and the
+  // context size at the last "Continue here" (the next offer needs FRESH_TOKENS more, or a smaller
+  // context: a new conversation).
+  let offer: string | null = null
+  let declinedAt: number | null = null
+  // True while that dialog is open: its AskUserQuestion call is not the model's and passes untouched.
+  let asking = false
 
   // The handoff must have been written at or after this context size before the main loop may
   // start more agents; null while the gate is off or not reached.
@@ -549,6 +586,25 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // The turn that wrote this session's handoff has ended: offer to clear and resume from it. Not at
+  // the hard limit, where the resumed session would be blocked the same way.
+  on('session.state', async ($, e, next) => {
+    const r = await next(e)
+    if (e.status !== 'idle' || offer === null) return r
+    const path = offer
+    offer = null
+    const snap = await read($, snapAtom)
+    const now = await $.clock.now()
+    if (tracked(snap?.limits ?? []).some(l => l.percentUsed >= o.hardLimitPercent && live(l, now))) return r
+    asking = true
+    try {
+      if (await offerResume($, path)) declinedAt = snap?.tokens ?? 0
+    } finally {
+      asking = false
+    }
+    return r
+  }).catch(($, e, next) => next(e))
+
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
     // Only the person's own typing decides whether Opus/Fable subagents were asked for.
@@ -581,6 +637,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    if (asking && e.tool === 'AskUserQuestion') return next(e)
     const main = e.agentId === undefined
     const snap = await read($, snapAtom)
     const path = 'file_path' in e && typeof e.file_path === 'string' ? e.file_path : ''
@@ -588,6 +645,8 @@ export const register: Register = (on, options) => {
     if (main) {
       recent.push(line)
       if (recent.length > 6) recent.shift()
+      // Work after the handoff write is not in the handoff: clearing now would lose it.
+      if (e.tool !== 'Read') offer = null
     }
 
     // Hard guard: at the hard limit only the handoff file may be read or written.
@@ -685,6 +744,8 @@ export const register: Register = (on, options) => {
       if (path !== '' && READS_AND_WRITES.has(e.tool) && (await isOwnHandoff($, path, o.handoffFile))) {
         const wrote = WRITES.has(e.tool)
         await update($, handoffAtom, held => ({ path, at: wrote ? (snap?.tokens ?? 0) : (held?.at ?? 0) }))
+        const tokens = snap?.tokens ?? 0
+        if (wrote && o.resumeOffer !== false && (declinedAt === null || tokens < declinedAt || tokens - declinedAt > FRESH_TOKENS)) offer = path
       } else if (resuming && e.tool === 'Read' && path !== '' && ID_SUFFIX.test(path.toLowerCase()) && isHandoffPath(path, o.handoffFile)) {
         // Resuming another session's handoff: continue in that file. Reading one outside the
         // handoff skill (an orchestrator checking a peer) adopts nothing.

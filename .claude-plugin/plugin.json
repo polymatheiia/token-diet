@@ -86,6 +86,12 @@
       "title": "Cross-session guard",
       "description": "Near the hard limit, also take the highest reading from other sessions' usage logs (needs the usage log), as the shell guard usage-guard.sh did.",
       "default": true
+    },
+    "resumeOffer": {
+      "type": "boolean",
+      "title": "Offer clear and resume",
+      "description": "After a turn that wrote this session's handoff, offer to clear the conversation and resume from that file.",
+      "default": true
     }
   },
   "license": "MIT",

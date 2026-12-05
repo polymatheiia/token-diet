@@ -23,7 +23,7 @@ The line `[token-diet] This session's handoff file: …` at the end of this prom
    - **Decisions** — choices made and pending questions for the user.
    - **Next** — ordered next steps, first one small.
 3. Don't run tests, reproductions or polish before writing — handoff first, verification after.
-4. Reply with one line: the path, and "safe to /clear; resume with `/token-diet:handoff resume <path>`" with the real path filled in.
+4. Reply with one line: the path, and that token-diet will offer to clear and resume when this turn ends (by hand: `/clear`, then `/token-diet:handoff resume <path>`), with the real path filled in.
 
 ## Resume (argument `resume [path]`)
 

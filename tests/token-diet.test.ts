@@ -3,6 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import { packRows } from '../hooks/band'
 import { SLIM_BLOCK_MAX } from '../hooks/breakdown'
+import { startResume } from '../hooks/resume'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
 const MIN = 60_000
@@ -856,4 +857,214 @@ test('other skills get no startup data', async ($, on) => {
   expect(handoff.text).not.toContain('Startup data')
   const other = await $.skill.prompt({ skill: 'commit', text: 'body', frontmatter: {}, source: 'plugin', pluginName: 'other' })
   expect(other.text).toBe('body')
+})
+
+// One-click clear and resume (0.6.0): the dialog after a turn that wrote this session's handoff.
+const HANDOFF = '/repo/HANDOFF.md'
+const OFFER = `Handoff written to ${HANDOFF}. Clear the conversation and resume from it?`
+
+// The engine beneath: answers the dialog with `answer()` (null = dismissed), records the clear,
+// the resume command, the prompt box and the toasts.
+const resumeRig = (on: Parameters<TestBody>[1], answer: () => string | null, skipLoad = false) => {
+  const seen = { asked: [] as string[], loads: [] as string[], runs: [] as string[], fills: [] as string[], toasts: [] as string[], logs: [] as string[], notes: [] as string[] }
+  mock.clock(on, { now: T0 })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('ui.toast', (_, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('ui.log', (_, e) => (seen.logs.push(e.text), { value: undefined }))
+  on('prompt.submit', (_, e) => (seen.notes.push(...(e.context ?? [])), { text: e.text, context: e.context }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.call', (_, e) => {
+    if (e.tool !== 'AskUserQuestion') return { result: {} }
+    const q = e.questions[0]?.question ?? ''
+    seen.asked.push(q)
+    const a = answer()
+    if (a === null) throw new Error('dismissed')
+    return { result: { questions: e.questions, answers: { [q]: a } } }
+  })
+  // The kit has nothing beneath session.load and refuses an { id } next() did not answer: a clear
+  // can only be refused here (next rejects, or { skip }). What runs after it is startResume's test.
+  on('session.load', (_, e, next) => (seen.loads.push(JSON.stringify({ id: e.id, messages: e.messages })), skipLoad ? { skip: 'on hold' } : next(e)))
+  on('command.run', (_, e) => (seen.runs.push(`${e.command} ${e.args}`), {}))
+  on('prompt.fill', (_, e) => (seen.fills.push(e.text), { isFilled: true }))
+  return seen
+}
+
+const writeHandoff = (agentId?: string) => ({ tool: 'Write' as const, file_path: HANDOFF, content: 'x', ...(agentId === undefined ? {} : { agentId }) })
+
+test('after a handoff write the idle session offers clear and resume', async ($, on) => {
+  const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([OFFER])
+  expect(seen.loads).toEqual(['{"messages":[]}'])
+
+  // The offer is taken once: the next idle asks nothing.
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+})
+
+test('continue here does nothing and re-offers only after 20k more context', async ($, on) => {
+  const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+  expect(seen.loads).toEqual([])
+  expect(seen.runs).toEqual([])
+
+  await $.session.measure(measure(60_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+
+  await $.session.measure(measure(71_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(2)
+})
+
+test('a dismissed dialog counts as continue here', async ($, on) => {
+  const seen = resumeRig(on, () => null)
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+  expect(seen.loads).toEqual([])
+  expect(seen.logs).toEqual([])
+
+  await $.session.measure(measure(60_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+})
+
+test('a smaller context after a decline offers again', async ($, on) => {
+  const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(300_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(1)
+
+  // A /clear by hand: a new conversation, far below the declined size.
+  await $.session.measure(measure(30_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked.length).toBe(2)
+})
+
+test('later work in the same turn cancels the offer', async ($, on) => {
+  const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/a.ts', old_string: 'a', new_string: 'b' })
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/a.ts' })
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([OFFER])
+})
+
+test('no offer at the hard limit', async ($, on) => {
+  const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(50_000, 96))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+  expect(seen.loads).toEqual([])
+})
+
+test('the dialog is not a tool call of the main loop: queued notes wait for the model', async ($, on) => {
+  const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  // A context nudge queued after the write, still waiting when the turn ends.
+  await $.session.measure(measure(160_000, 10))
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([OFFER])
+  await $.prompt.submit(typed('next'))
+  expect(seen.notes.join('\n')).toContain('160k')
+})
+
+test("no offer for a subagent's write", async ($, on) => {
+  const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff('a1'))
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+})
+
+test('resumeOffer false turns it off', { options: { resumeOffer: false } }, async ($, on) => {
+  const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+})
+
+for (const skipped of [false, true]) {
+  test(`a refused clear runs nothing and says how to do it by hand (${skipped ? 'skip' : 'rejected'})`, async ($, on) => {
+    const seen = resumeRig(on, () => 'Clear and resume', skipped)
+    await $.session.measure(measure(50_000, 10))
+    await $.tool.call(writeHandoff())
+    await $.session.state({ status: 'idle' })
+    expect(seen.loads).toEqual(['{"messages":[]}'])
+    expect(seen.runs).toEqual([])
+    expect(seen.fills).toEqual([])
+    expect(seen.toasts.length).toBe(1)
+    expect(seen.toasts[0]).toContain('/clear')
+    expect(seen.toasts[0]).toContain(`/token-diet:handoff resume ${HANDOFF}`)
+  })
+}
+
+// What runs after the clear, with the engine's calls passed in: the kit cannot clear a session.
+const resumeIO = (runOk: (attempt: number) => boolean, filled = true) => {
+  const seen = { runs: [] as string[], waits: [] as number[], fills: [] as string[], toasts: [] as string[] }
+  const io = {
+    run: async (args: string) => {
+      seen.runs.push(args)
+      if (!runOk(seen.runs.length)) throw new Error('no command named /token-diet:handoff in this session')
+    },
+    sleep: async (ms: number) => void seen.waits.push(ms),
+    fill: async (text: string) => (seen.fills.push(text), filled),
+    toast: (text: string) => void seen.toasts.push(text),
+  }
+  return { seen, io }
+}
+
+test('after the clear the resume runs at once when the command is there', async () => {
+  const { seen, io } = resumeIO(() => true)
+  await startResume(io, HANDOFF)
+  expect(seen.runs).toEqual([`resume ${HANDOFF}`])
+  expect(seen.waits).toEqual([])
+  expect(seen.fills).toEqual([])
+  expect(seen.toasts).toEqual([])
+})
+
+test('the resume is retried while the command list is rebuilt', async () => {
+  const { seen, io } = resumeIO(n => n === 2)
+  await startResume(io, HANDOFF)
+  expect(seen.runs.length).toBe(2)
+  expect(seen.waits).toEqual([300])
+  expect(seen.fills).toEqual([])
+})
+
+test('if the resume command cannot run, it is put in the prompt box', async () => {
+  const { seen, io } = resumeIO(() => false)
+  await startResume(io, HANDOFF)
+  expect(seen.runs.length).toBe(3)
+  expect(seen.waits).toEqual([300, 1500])
+  expect(seen.fills).toEqual([`/token-diet:handoff resume ${HANDOFF}`])
+  expect(seen.toasts.length).toBe(1)
+  expect(seen.toasts[0]).toContain('Enter')
+})
+
+test('if the prompt box cannot take it either, the toast gives the command', async () => {
+  const { seen, io } = resumeIO(() => false, false)
+  await startResume(io, HANDOFF)
+  expect(seen.toasts.length).toBe(1)
+  expect(seen.toasts[0]).toContain(`/token-diet:handoff resume ${HANDOFF}`)
+  expect(seen.toasts[0]).not.toContain('Enter')
 })
