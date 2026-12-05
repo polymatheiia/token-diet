@@ -6,6 +6,7 @@ import { addUsage, isEmpty, parseRows, report } from './usage'
 import type { Row, Spent } from './usage'
 import { packRows } from './band'
 import type { Segment } from './band'
+import { capBlock, formatBreakdown } from './breakdown'
 
 const snapAtom = atom({ plugin: 'token-diet', key: 'snap' } as const, null)
 const notesAtom = atom({ plugin: 'token-diet', key: 'notes' } as const, [])
@@ -354,6 +355,22 @@ async function usageReport($: EngineInterface, days: number, warnStart: number) 
   return report(rows, files, days, groups, warnStart)
 }
 
+// What /token-diet:slim reads instead of pastes: the usage report first, so the cap never drops
+// it, then the /context breakdown, counted as /context counts it or else estimated.
+async function startupData($: EngineInterface, warnStart: number): Promise<string> {
+  let body = 'Context breakdown unavailable: ask the user for /context.'
+  for (const detail of ['full', 'summary'] as const) {
+    try {
+      const b = (await $.session.usage({ breakdown: detail })).context.breakdown
+      if (b !== undefined) {
+        body = formatBreakdown(b, detail === 'summary')
+        break
+      }
+    } catch {}
+  }
+  return capBlock(`[token-diet] Startup data\n\n${await usageReport($, 7, warnStart)}\n\n${body}`)
+}
+
 export const register: Register = (on, options) => {
   const o = options as unknown as Options
   const keep = (o.keepStrongFor ?? '')
@@ -555,6 +572,8 @@ export const register: Register = (on, options) => {
       const text = capSkill(ran.text, o.skillBodyMaxChars, e.path)
       return text === ran.text ? ran : { text }
     }
+    // Slim gets the /context breakdown and the usage report, so the user pastes neither.
+    if (/(^|:)slim$/.test(e.skill)) return { text: `${ran.text}\n\n${await startupData($, o.startupWarnTokens)}` }
     if (!/(^|:)handoff$/.test(e.skill)) return ran
     const path = await target($, o.handoffFile)
     resuming = (await read($, handoffAtom)) === null

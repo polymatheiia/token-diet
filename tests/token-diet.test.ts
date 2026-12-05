@@ -1,7 +1,8 @@
-import type { UsageUnit } from 'claude-code'
+import type { SessionContextBreakdown, UsageUnit } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import { packRows } from '../hooks/band'
+import { SLIM_BLOCK_MAX } from '../hooks/breakdown'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
 const MIN = 60_000
@@ -731,4 +732,128 @@ test('crossSession off ignores other sessions', { options: { crossSession: false
   await $.session.measure(measure(50_000, 92))
   const ok = await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(ok.deny).toBeUndefined()
+})
+
+// A /context breakdown as session.usage answers it, with only the parts slim reads filled in.
+const breakdown = (over: Partial<SessionContextBreakdown> = {}): SessionContextBreakdown => ({
+  categories: [
+    { name: 'System prompt', tokens: 4_000, color: 'gray', isDeferred: false, kind: 'used' },
+    { name: 'System tools', tokens: 12_000, color: 'gray', isDeferred: false, kind: 'used' },
+    { name: 'MCP tools', tokens: 900, color: 'cyan', isDeferred: false, kind: 'used' },
+    { name: 'Messages', tokens: 3_000, color: 'purple', isDeferred: false, kind: 'used' },
+    { name: 'Free space', tokens: 900_000, color: 'gray', isDeferred: false, kind: 'free' },
+  ],
+  totalTokens: 20_000,
+  maxTokens: 1_000_000,
+  rawMaxTokens: 1_000_000,
+  autocompactSource: 'model-default',
+  percentage: 2,
+  gridRows: [],
+  model: 'claude-opus-5-5',
+  memoryFiles: [{ path: '/home/u/.claude/CLAUDE.md', type: 'User', tokens: 1_200 }],
+  mcpTools: [
+    { name: 'mcp__dayglance__dayglance_ping', serverName: 'dayglance', tokens: 300, isLoaded: true },
+    { name: 'mcp__dayglance__dayglance_get_today', serverName: 'dayglance', tokens: 600, isLoaded: true },
+  ],
+  agents: [{ agentType: 'Explore', source: 'built-in', tokens: 250 }],
+  skills: {
+    totalSkills: 3,
+    includedSkills: 3,
+    tokens: 1_150,
+    skillFrontmatter: [
+      { name: 'token-diet:slim', source: 'plugin', pluginName: 'token-diet', tokens: 1_000 },
+      { name: 'tiny-a', source: 'user', tokens: 75 },
+      { name: 'tiny-b', source: 'user', tokens: 75 },
+    ],
+  },
+  isAutoCompactEnabled: true,
+  apiUsage: null,
+  systemTools: [
+    { name: 'Read', tokens: 2_000 },
+    { name: 'Bash', tokens: 6_000 },
+    { name: 'Edit', tokens: 4_000 },
+  ],
+  ...over,
+})
+
+const usageWith = (bd: (detail: 'full' | 'summary') => SessionContextBreakdown) => (_: unknown, e: { breakdown?: 'full' | 'summary' }) => ({
+  value: {
+    startedAt: T0,
+    rateLimits: [],
+    context: { tokens: 20_000, window: 1_000_000, percent: 2, ...(e.breakdown === undefined ? {} : { breakdown: bd(e.breakdown) }) },
+  },
+})
+
+const slimLoad = { skill: 'token-diet:slim', text: 'body', frontmatter: {}, source: 'plugin', pluginName: 'token-diet' } as const
+const block = (text: string) => text.slice(text.indexOf('[token-diet] Startup data'))
+
+test('slim gets the context breakdown and the usage report', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  disk(on)
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.usage', usageWith(() => breakdown()))
+  const { text } = await $.skill.prompt(slimLoad)
+  expect(text.startsWith('body')).toBe(true)
+  const b = block(text)
+  expect(b).toContain('[token-diet] Startup data')
+  expect(b).not.toContain('(estimated)')
+  expect(b).toContain('dayglance (2 tools) 900')
+  expect(b.indexOf('dayglance (2 tools) 900')).toBeLessThan(b.indexOf('dayglance_get_today 600'))
+  expect(b.indexOf('dayglance_get_today 600')).toBeLessThan(b.indexOf('dayglance_ping 300'))
+  expect(b.indexOf('Bash 6000')).toBeLessThan(b.indexOf('Edit 4000'))
+  expect(b.indexOf('Edit 4000')).toBeLessThan(b.indexOf('Read 2000'))
+  expect(b).toContain('2 others, 150 tokens')
+  expect(b).toContain('CLAUDE.md 1200')
+  expect(b).not.toContain('Free space')
+  expect(b).toContain('token-diet usage log: last 7 days')
+})
+
+test('slim falls back to the estimated breakdown', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  disk(on)
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.usage', usageWith(detail => {
+    if (detail === 'full') throw new Error('count request failed')
+    return breakdown()
+  }))
+  const b = block((await $.skill.prompt(slimLoad)).text)
+  expect(b).toContain('(estimated)')
+  expect(b).toContain('dayglance (2 tools) 900')
+})
+
+test('slim says when no breakdown could be read', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  disk(on)
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.usage', usageWith(() => {
+    throw new Error('no session bound')
+  }))
+  const b = block((await $.skill.prompt(slimLoad)).text)
+  expect(b).toContain('breakdown unavailable: ask the user for /context')
+  expect(b).toContain('token-diet usage log: last 7 days')
+})
+
+test('slim block stays bounded', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  disk(on)
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  const many = Array.from({ length: 1_200 }, (_, i) => ({ name: `mcp__big${i % 6}__tool_number_${i}`, serverName: `big${i % 6}`, tokens: 200, isLoaded: true }))
+  on('session.usage', usageWith(() => breakdown({ mcpTools: many })))
+  const b = block((await $.skill.prompt(slimLoad)).text)
+  expect(b.length).toBeLessThanOrEqual(SLIM_BLOCK_MAX + 200)
+  expect(b.split('\n').at(-1)).toMatch(/\d+ chars cut/)
+  // The cut takes the end of the breakdown, never the usage report.
+  expect(b).toContain('token-diet usage log: last 7 days')
+})
+
+test('other skills get no startup data', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  disk(on)
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  on('session.usage', usageWith(() => breakdown()))
+  const handoff = await $.skill.prompt({ ...slimLoad, skill: 'token-diet:handoff' })
+  expect(handoff.text).toContain("This session's handoff file")
+  expect(handoff.text).not.toContain('Startup data')
+  const other = await $.skill.prompt({ skill: 'commit', text: 'body', frontmatter: {}, source: 'plugin', pluginName: 'other' })
+  expect(other.text).toBe('body')
 })
