@@ -1,7 +1,7 @@
 {
   "name": "token-diet",
-  "version": "0.5.0",
-  "description": "Keeps Claude Code sessions cheap: context and usage band with burn-rate and weekly-pace projections, escalating handoff nudges, a spawn gate for large contexts, a 95% guard that writes the handoff itself and reads other sessions' usage, a usage log that measures what the limit counts and the startup size, /token-diet:slim to cut what sessions load at start, and Sonnet for subagents.",
+  "version": "0.6.0",
+  "description": "Keeps Claude Code sessions cheap: context and usage band with burn-rate and weekly-pace projections, escalating handoff nudges, a spawn gate for large contexts, a 95% guard that writes the handoff itself and reads other sessions' usage, a one-click clear-and-resume offer after a handoff, a usage log that measures what the limit counts and the startup size, /token-diet:slim to cut what sessions load at start (with its data attached), and Sonnet for subagents.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "contextNudgeTokens": {
