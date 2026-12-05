@@ -9,7 +9,7 @@ Goal: lower the context every session starts with, cutting only what past use sh
 
 ## 1. Measure
 
-1. Use the `[token-diet] Startup data` block appended below: the usage report (startup size over 7 days) and the `/context` breakdown by category, built-in tools, MCP tools per server, skills, memory files and agents. Ask the user to run `/context` only when that block says the breakdown is unavailable. `Messages` is this conversation, not startup.
+1. Use the `[token-diet] Startup data` block appended below: the usage report (startup size over 7 days) and the `/context` breakdown by category, built-in tools, MCP tools per server, skills, memory files and agents. MCP server totals come before skills, memory files and agents; the per-tool MCP list comes last, and a closing `chars cut` line means only that list is incomplete. Ask the user to run `/context` only when that block says the breakdown is unavailable. `Messages` is this conversation, not startup.
 2. Run `python3 -I <base directory>/tool_use.py "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" 60`, where `<base directory>` is the path in the "Base directory for this skill:" line above. It prints how often each tool, MCP server and skill was used in the last 60 days of main-session transcripts. `skills` counts Skill tool loads; `slash_commands` counts typed commands, and a command named after a skill is a load of that skill, so add the two.
 3. Read the profile's `settings.json` (`enabledPlugins`, `permissions.deny`, `skillOverrides`, `env`) and `claude mcp list`, `claude plugin list`.
 

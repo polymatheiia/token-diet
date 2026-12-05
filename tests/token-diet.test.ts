@@ -845,6 +845,11 @@ test('slim block stays bounded', async ($, on) => {
   expect(b.split('\n').at(-1)).toMatch(/\d+ chars cut/)
   // The cut takes the end of the breakdown, never the usage report.
   expect(b).toContain('token-diet usage log: last 7 days')
+  // Only per-tool MCP lines are cut: every server's total, the skills, memory files and agents stay.
+  for (let s = 0; s < 6; s++) expect(b).toContain(`big${s} (200 tools) 40000`)
+  expect(b).toContain('token-diet:slim 1000')
+  expect(b).toContain('CLAUDE.md 1200')
+  expect(b).toContain('Explore 250')
 })
 
 test('other skills get no startup data', async ($, on) => {
@@ -893,6 +898,7 @@ const writeHandoff = (agentId?: string) => ({ tool: 'Write' as const, file_path:
 
 test('after a handoff write the idle session offers clear and resume', async ($, on) => {
   const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
@@ -906,6 +912,7 @@ test('after a handoff write the idle session offers clear and resume', async ($,
 
 test('continue here does nothing and re-offers only after 20k more context', async ($, on) => {
   const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
@@ -926,6 +933,7 @@ test('continue here does nothing and re-offers only after 20k more context', asy
 
 test('a dismissed dialog counts as continue here', async ($, on) => {
   const seen = resumeRig(on, () => null)
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
@@ -941,13 +949,15 @@ test('a dismissed dialog counts as continue here', async ($, on) => {
 
 test('a smaller context after a decline offers again', async ($, on) => {
   const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(300_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
   expect(seen.asked.length).toBe(1)
 
-  // A /clear by hand: a new conversation, far below the declined size.
+  // A /clear by hand: a new conversation, far below the declined size, that has done some work.
   await $.session.measure(measure(30_000, 10))
+  await $.session.measure(measure(55_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
   expect(seen.asked.length).toBe(2)
@@ -955,6 +965,7 @@ test('a smaller context after a decline offers again', async ($, on) => {
 
 test('later work in the same turn cancels the offer', async ($, on) => {
   const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   await $.tool.call({ tool: 'Edit', file_path: '/repo/src/a.ts', old_string: 'a', new_string: 'b' })
@@ -967,8 +978,32 @@ test('later work in the same turn cancels the offer', async ($, on) => {
   expect(seen.asked).toEqual([OFFER])
 })
 
+test('a handoff written within 20k of the startup size gets no offer: a resumed conversation updating it', async ($, on) => {
+  const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(40_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+
+  await $.session.measure(measure(46_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([OFFER])
+})
+
+test('a tool call running beside the handoff write cancels the offer', async ($, on) => {
+  const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(50_000, 10))
+  await Promise.all([$.tool.call(writeHandoff()), $.tool.call({ tool: 'Bash', command: 'make' })])
+  await $.session.state({ status: 'idle' })
+  expect(seen.asked).toEqual([])
+})
+
 test('no offer at the hard limit', async ($, on) => {
   const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 96))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
@@ -978,6 +1013,7 @@ test('no offer at the hard limit', async ($, on) => {
 
 test('the dialog is not a tool call of the main loop: queued notes wait for the model', async ($, on) => {
   const seen = resumeRig(on, () => 'Continue here')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   // A context nudge queued after the write, still waiting when the turn ends.
@@ -990,6 +1026,7 @@ test('the dialog is not a tool call of the main loop: queued notes wait for the 
 
 test("no offer for a subagent's write", async ($, on) => {
   const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff('a1'))
   await $.session.state({ status: 'idle' })
@@ -998,6 +1035,7 @@ test("no offer for a subagent's write", async ($, on) => {
 
 test('resumeOffer false turns it off', { options: { resumeOffer: false } }, async ($, on) => {
   const seen = resumeRig(on, () => 'Clear and resume')
+  await $.session.measure(measure(25_000, 10))
   await $.session.measure(measure(50_000, 10))
   await $.tool.call(writeHandoff())
   await $.session.state({ status: 'idle' })
@@ -1007,6 +1045,7 @@ test('resumeOffer false turns it off', { options: { resumeOffer: false } }, asyn
 for (const skipped of [false, true]) {
   test(`a refused clear runs nothing and says how to do it by hand (${skipped ? 'skip' : 'rejected'})`, async ($, on) => {
     const seen = resumeRig(on, () => 'Clear and resume', skipped)
+    await $.session.measure(measure(25_000, 10))
     await $.session.measure(measure(50_000, 10))
     await $.tool.call(writeHandoff())
     await $.session.state({ status: 'idle' })

@@ -426,6 +426,9 @@ export const register: Register = (on, options) => {
   let declinedAt: number | null = null
   // True while that dialog is open: its AskUserQuestion call is not the model's and passes untouched.
   let asking = false
+  // Main-loop tool calls other than Read, counted as they start: a handoff write arms the offer only
+  // if none started while it ran (a parallel call's work is not in the handoff either).
+  let laterWork = 0
 
   // The handoff must have been written at or after this context size before the main loop may
   // start more agents; null while the gate is off or not reached.
@@ -646,8 +649,12 @@ export const register: Register = (on, options) => {
       recent.push(line)
       if (recent.length > 6) recent.shift()
       // Work after the handoff write is not in the handoff: clearing now would lose it.
-      if (e.tool !== 'Read') offer = null
+      if (e.tool !== 'Read') {
+        offer = null
+        laterWork += 1
+      }
     }
+    const mark = laterWork
 
     // Hard guard: at the hard limit only the handoff file may be read or written.
     let limits = tracked(snap?.limits ?? [])
@@ -745,7 +752,11 @@ export const register: Register = (on, options) => {
         const wrote = WRITES.has(e.tool)
         await update($, handoffAtom, held => ({ path, at: wrote ? (snap?.tokens ?? 0) : (held?.at ?? 0) }))
         const tokens = snap?.tokens ?? 0
-        if (wrote && o.resumeOffer !== false && (declinedAt === null || tokens < declinedAt || tokens - declinedAt > FRESH_TOKENS)) offer = path
+        // Not for a conversation that has grown less than FRESH_TOKENS since the start (a resumed one
+        // updating its file): clearing it saves little.
+        const grown = tokens - (await read($, startAtom)) > FRESH_TOKENS
+        const fresh = declinedAt === null || tokens < declinedAt || tokens - declinedAt > FRESH_TOKENS
+        if (wrote && o.resumeOffer !== false && grown && fresh && laterWork === mark) offer = path
       } else if (resuming && e.tool === 'Read' && path !== '' && ID_SUFFIX.test(path.toLowerCase()) && isHandoffPath(path, o.handoffFile)) {
         // Resuming another session's handoff: continue in that file. Reading one outside the
         // handoff skill (an orchestrator checking a peer) adopts nothing.

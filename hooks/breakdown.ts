@@ -37,24 +37,28 @@ export const formatBreakdown = (b: SessionContextBreakdown, isEstimated: boolean
   out.push(...section('System tools', b.systemTools))
   out.push(...section('Deferred built-in tools', b.deferredBuiltinTools?.map(t => ({ name: t.isLoaded ? `${t.name} (loaded)` : t.name, tokens: t.tokens }))))
 
-  // MCP tools by server, heaviest server first, each server's tools under it.
+  // MCP servers, heaviest first: their totals here, each server's tools at the very end, so the
+  // cap only ever cuts per-tool lines (a profile with hundreds of MCP tools keeps everything else).
   const servers = new Map<string, Entry[]>()
   for (const t of b.mcpTools) {
     const prefix = `mcp__${t.serverName}__`
     const name = t.name.startsWith(prefix) ? t.name.slice(prefix.length) : t.name
     servers.set(t.serverName, [...(servers.get(t.serverName) ?? []), { name, tokens: t.tokens }])
   }
-  if (servers.size > 0) {
-    out.push('MCP tools:')
-    const totals = [...servers].map(([name, tools]) => ({ name, tools, tokens: tools.reduce((n, t) => n + t.tokens, 0) })).sort(byTokens)
-    for (const s of totals) out.push(`  ${s.name} (${s.tools.length} tools) ${s.tokens}`, ...lines(s.tools, '    '))
-  }
+  const totals = [...servers].map(([name, tools]) => ({ name, tools, tokens: tools.reduce((n, t) => n + t.tokens, 0) })).sort(byTokens)
+  const label = (s: (typeof totals)[number]) => `${s.name} (${s.tools.length} tools) ${s.tokens}`
+  if (totals.length > 0) out.push('MCP servers:', ...totals.map(s => `  ${label(s)}`))
 
   if (b.skills !== undefined && b.skills.skillFrontmatter.length > 0) {
     out.push(`Skills (${b.skills.includedSkills} of ${b.skills.totalSkills} included, ${b.skills.tokens} tokens):`, ...lines(b.skills.skillFrontmatter, '  '))
   }
   out.push(...section('Memory files', b.memoryFiles.map(m => ({ name: m.path, tokens: m.tokens }))))
   out.push(...section('Agents', b.agents.map(a => ({ name: a.agentType, tokens: a.tokens }))))
+
+  if (totals.length > 0) {
+    out.push('MCP tools by server:')
+    for (const s of totals) out.push(`  ${label(s)}`, ...lines(s.tools, '    '))
+  }
   return out.join('\n')
 }
 
