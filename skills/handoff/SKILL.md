@@ -20,8 +20,10 @@ The line `[token-diet] This session's handoff file: …` at the end of this prom
    - **In progress** — branch/worktree, last commit, what's half-done, exact next command.
    - **In flight** — everything still running or owned elsewhere: background agents (name or id, task, where its result lands), peer sessions (name, what each owns, what it is waiting for), scheduled wakeups, long-running commands. "None" if nothing.
    - **Deliverables** — anything the user asked for that exists only in this conversation (report text, summary, numbers): paste it here or into its own file and link it. Never leave it only in context.
+   - **Answered** — what the user already decided or replied, so a fresh session does not ask again.
+   - **Deferred** — what was put off, and until when. Also record each with `mcp__token-diet__record` if that tool is there.
    - **Decisions** — choices made and pending questions for the user.
-   - **Next** — ordered next steps, first one small.
+   - **Next** — ordered next steps, first one small. Never list a deferred item here.
 3. Don't run tests, reproductions or polish before writing — handoff first, verification after.
 4. Reply with one line: the path, and that token-diet will offer to clear and resume when this turn ends (by hand: `/clear`, then `/token-diet:handoff resume <path>`), with the real path filled in.
 
@@ -29,4 +31,5 @@ The line `[token-diet] This session's handoff file: …` at the end of this prom
 
 1. With a path: read that file. Without one: list the handoff files here (`HANDOFF.md` and any `HANDOFF-<tag>.md` beside it, or the files in `handoffs/` whose names end in an 8-character tag), newest first, show the user up to five with their Goal lines, and ask which one. Don't pick one yourself, and don't take the newest file in the folder for a handoff.
 2. Check drift cheaply: `git status -sb`, `git log -3 --oneline` on the named branches, and whether anything under **In flight** has finished. Don't re-read files the handoff already summarises.
-3. Report in ≤5 lines: where things stand, any drift, the first next step. Then do it. Keep updating the same file from here on.
+3. A record attached to the handoff you read holds the user's own words: do not ask an answered question again, and do not start a deferred item.
+4. Report in ≤5 lines: where things stand, any drift, the first next step. Then do it. Keep updating the same file from here on.

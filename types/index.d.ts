@@ -31,6 +31,8 @@ declare module 'claude-code' {
       start: number
       /** Advisor calls (a server tool) since the last usage-log line. */
       adv: number
+      /** The record this conversation writes to ('' until first needed), and the ids it added there. */
+      record: { id: string; mine: string[] }
     }
   }
 }

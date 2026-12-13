@@ -3,6 +3,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import { packRows } from '../hooks/band'
 import { SLIM_BLOCK_MAX } from '../hooks/breakdown'
+import { parseRecord } from '../hooks/record'
 import { startResume } from '../hooks/resume'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
@@ -1106,4 +1107,195 @@ test('if the prompt box cannot take it either, the toast gives the command', asy
   expect(seen.toasts.length).toBe(1)
   expect(seen.toasts[0]).toContain(`/token-diet:handoff resume ${HANDOFF}`)
   expect(seen.toasts[0]).not.toContain('Enter')
+})
+
+// The record: what the user said and what was put off, kept outside the handoff.
+const turn = (answer: string, agentId?: string) => ({ answer, durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' as const, ...(agentId === undefined ? {} : { agentId }) })
+
+const recordRig = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, stored: Record<string, unknown> = {}) => {
+  const seen = { toasts: [] as string[], sets: [] as [string, unknown][], ran: [] as string[] }
+  mock.clock(on, { now: T0 })
+  disk(on, files)
+  const kept = new Map(Object.entries(stored))
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => (seen.sets.push([e.key, e.value]), kept.set(e.key, e.value), { value: undefined }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } as never }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('ui.toast', (_, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('command.run', () => ({}))
+  on('tool.call', (_, e) => {
+    seen.ran.push(e.tool)
+    if (e.tool !== 'AskUserQuestion') return { result: {} }
+    return { result: { questions: e.questions, answers: { [e.questions[0]?.question ?? '']: 'B' } } }
+  })
+  return seen
+}
+
+const recordFiles = (files: Record<string, string>) => Object.keys(files).filter(p => p.startsWith('/cfg/token-diet/record/'))
+const entries = (files: Record<string, string>) => parseRecord(files[recordFiles(files)[0] ?? ''] ?? '').entries
+const record = (input: Record<string, unknown>, agentId?: string) => ({ tool: 'mcp__token-diet__record', ...input, ...(agentId === undefined ? {} : { agentId }) }) as never
+
+test('a typed reply is recorded with the message it answered', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.turn.complete(turn('Halt the file?'))
+  await $.prompt.submit(typed('yes, in memory only'))
+
+  expect(recordFiles(files).length).toBe(1)
+  expect(entries(files)).toEqual([{ id: 'R1', t: T0, kind: 'reply', text: 'yes, in memory only', asked: 'Halt the file?' }])
+  expect(files[recordFiles(files)[0] ?? '']).toContain('/t/s.jsonl')
+})
+
+test('commands, meta and subagent turns record nothing', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.turn.complete(turn('Q?'))
+  await $.turn.complete(turn('from a subagent', 'a1'))
+  await $.prompt.submit({ ...typed('/clear'), command: { name: 'clear', args: '' } } as never)
+  await $.prompt.submit({ ...typed('a reminder'), isMeta: true })
+  await $.prompt.submit({ text: 'from a plugin', wait: false, origin: { kind: 'task-notification' } })
+  expect(recordFiles(files)).toEqual([])
+
+  await $.prompt.submit(typed('ok'))
+  expect(entries(files).map(e => [e.text, e.asked])).toEqual([['ok', 'Q?']])
+})
+
+test('an AskUserQuestion choice is recorded', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Which one?', header: 'h', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }] })
+
+  expect(entries(files)).toEqual([{ id: 'R1', t: T0, kind: 'answer', text: 'B', asked: 'Which one?' }])
+})
+
+test('the record tool works at the hard limit, refuses a subagent and never writes the user\'s words', async ($, on) => {
+  const files: Record<string, string> = {}
+  const seen = recordRig(on, files)
+  await $.session.measure(measure(50_000, 96))
+
+  const ok = await $.tool.call(record({ kind: 'deferred', text: 'db encryption until July' }))
+  expect(why(ok)).toBe('')
+  expect((await $.tool.call(record({ kind: 'open', text: 'x' }, 'a1'))).deny).toBeDefined()
+  expect((await $.tool.call(record({ kind: 'reply', text: 'do it' }))).deny).toBeDefined()
+  expect((await $.tool.call(record({ kind: 'closed', text: 'done', closes: 'R1', cites: 'R1' }))).deny).toContain('newer')
+  expect(entries(files).map(e => e.kind)).toEqual(['deferred'])
+  expect(seen.ran).toEqual([])
+})
+
+test('the record cannot be edited', async ($, on) => {
+  const seen = recordRig(on)
+  const path = '/cfg/token-diet/record/2026-11-21-0a1b2c3d.jsonl'
+
+  expect((await $.tool.call({ tool: 'Write', file_path: path, content: 'x' })).deny).toContain('mcp__token-diet__record')
+  expect((await $.tool.call({ tool: 'Edit', file_path: path, old_string: 'a', new_string: 'b' })).deny).toBeDefined()
+  expect(seen.ran).toEqual([])
+})
+
+test('writing a handoff maps it to the record', async ($, on) => {
+  const files: Record<string, string> = {}
+  const seen = recordRig(on, files)
+
+  await $.prompt.submit(typed('keep it in memory'))
+  await $.tool.call(writeHandoff())
+
+  const id = (recordFiles(files)[0] ?? '').replace(/^.*\/|\.jsonl$/g, '')
+  expect(seen.sets).toContainEqual([`record:${HANDOFF}`, id])
+})
+
+const OLD = '/cfg/token-diet/record/2026-11-20-aaaaaaaa.jsonl'
+const oldFiles = () => ({ [OLD]: `${JSON.stringify({ id: 'R1', t: 1, kind: 'reply', text: 'in memory only' })}\n` })
+const oldStore = { [`record:${HANDOFF}`]: '2026-11-20-aaaaaaaa' }
+
+test('reading a handoff on resume brings its record, once', async ($, on) => {
+  const files: Record<string, string> = oldFiles()
+  recordRig(on, files, oldStore)
+
+  await $.prompt.submit(typed('carry on please'))
+  await $.command.run(slash('token-diet:handoff', `resume ${HANDOFF}`))
+  const first = notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))
+  expect(first).toContain('in memory only')
+  expect(first).toContain('carry on please')
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+
+  // This conversation now writes into that record, and what it said before the resume moved there.
+  await $.prompt.submit(typed('and then this'))
+  expect(parseRecord(files[OLD] ?? '').entries.map(e => e.text)).toEqual(['in memory only', 'carry on please', 'and then this'])
+})
+
+test('the Skill tool resumes too, and reading a handoff otherwise brings nothing', async ($, on) => {
+  recordRig(on, oldFiles(), oldStore)
+
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+  await $.tool.call({ tool: 'Skill', skill: 'token-diet:handoff', args: `resume ${HANDOFF}` })
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toContain('in memory only')
+
+  await $.turn.complete(turn('done'))
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+})
+
+test('an unwritable record does not stop the session', async ($, on) => {
+  const toasts: string[] = []
+  mock.clock(on, { now: T0 })
+  mock.store(on)
+  on('env.get', () => ({ value: '/cfg' }))
+  on('fs.exists', () => ({ value: false }))
+  on('fs.read', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.write', () => {
+    throw new Error('EACCES')
+  })
+  on('ui.toast', (_, e) => (toasts.push(e.text), { value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+
+  expect((await $.prompt.submit(typed('one'))).text).toBe('one')
+  expect((await $.prompt.submit(typed('two'))).text).toBe('two')
+  expect(toasts.length).toBe(1)
+})
+
+test('record false records nothing and registers no tool', { options: { record: false } }, async ($, on) => {
+  const files: Record<string, string> = {}
+  const tools: string[] = []
+  recordRig(on, files)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (tools.push(e.name), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+  await $.prompt.submit(typed('hello'))
+
+  expect(tools).toEqual([])
+  expect(recordFiles(files)).toEqual([])
+})
+
+test('the record tool is registered at session start', async ($, on) => {
+  const tools: string[] = []
+  mock.clock(on, { now: T0 })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (tools.push(e.name), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+
+  expect(tools).toEqual(['record'])
+})
+
+// The plugin's own command.run skips its own hooks, so the one-click resume marks itself.
+test('the one-click clear and resume brings the record too', async ($, on) => {
+  resumeRig(on, () => 'Clear and resume')
+  disk(on, oldFiles())
+  on('store.get', (_, e) => ({ value: e.key === `record:${HANDOFF}` ? '2026-11-20-aaaaaaaa' : undefined }))
+  on('store.set', () => ({ value: undefined }))
+
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toContain('in memory only')
 })

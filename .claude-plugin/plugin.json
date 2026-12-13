@@ -92,6 +92,12 @@
       "title": "Offer clear and resume",
       "description": "After a turn that wrote this session's handoff, offer to clear the conversation and resume from that file.",
       "default": true
+    },
+    "record": {
+      "type": "boolean",
+      "title": "Record",
+      "description": "Keep what you said and what was put off (your typed prompts and question answers, verbatim, plus the model's deferrals) in token-diet/record/ in your Claude Code config folder, and give it to a session that resumes a handoff.",
+      "default": true
     }
   },
   "license": "MIT",
