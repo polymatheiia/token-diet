@@ -43,7 +43,7 @@ B also takes the two sections from A, so the handoff stays readable on its own.
 
 Always on, in manual sessions too (`record: false` turns it off).
 
-**Where.** `<config>/token-diet/record/<id>.md`, not in the project: it holds your
+**Where.** `<config>/token-diet/record/<id>.jsonl`, not in the project: it holds your
 words verbatim and must not end up in a commit. `$.store` maps a handoff's absolute
 path to its record, so a resume finds it.
 
@@ -53,16 +53,17 @@ path to its record, so a resume finds it.
 |---|---|---|
 | `reply` | mod | Your typed prompt, plus the end of the message it answered. Commands are skipped. |
 | `answer` | mod | An AskUserQuestion question and your choice. |
-| `deferred` | model, via a `token_diet_record` tool | Something put off, and until when. |
+| `deferred` | model, via the `mcp__token-diet__record` tool | Something put off, and until when. |
 | `open` | model | A question waiting for you. |
 | `closed` | model | Ends a `deferred` or `open` entry. Must cite a `reply` or `answer` id newer than it; the mod rejects it otherwise. |
+| `finished` | model | Nothing unblocked is left; auto mode stops. |
 
 The model has no way to edit or remove an entry through the mod. Writes and Edits to
 the record are denied. A Bash command could still alter the file; this is not a
 security boundary.
 
-**Reading it back.** On `handoff resume`, the mod appends the record to the skill
-text, so loading it does not depend on the model choosing to. Instructions with it:
+**Reading it back.** On `handoff resume`, the mod attaches the record to the
+result of reading the handoff, so loading it does not depend on the model choosing to. Instructions with it:
 do not ask an answered question again; do not start a deferred item.
 
 **Size.** Deferred and open entries are always whole. Above 12,000 characters, older
@@ -82,9 +83,9 @@ The band shows `auto · cycle 3`. Typing any other prompt or pressing Esc stops 
 
 1. Background agents or commands still running: wait.
 2. The model recorded `finished`, or nothing unblocked is left: stop.
-3. The handoff is older than the last work: ask for a handoff.
-4. Context is past `contextNudgeTokens`: clear, then resume (no dialog).
-5. Otherwise: submit "continue".
+3. Context is past `contextNudgeTokens`: ask for a handoff if the last one is older
+   than the last work; otherwise clear, then resume (no dialog).
+4. Otherwise: submit "continue".
 
 **Questions.** AskUserQuestion is denied with: record it as `open`, carry on with
 work that does not depend on it. The same applies to anything that needs your
