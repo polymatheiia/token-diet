@@ -100,7 +100,7 @@ Each step kicks in on its own. You don't have to remember anything.
 
 ## 🔁 Always on
 
-- **Subagents run on Sonnet.** Applies to `general-purpose`, `Explore`, `Plan` and `claude` subagents without a model, and any subagent asking for opus/fable.
+- **Subagents run on Sonnet.** Set as the agent starts, so auto permission mode accepts the call. Applies to `general-purpose`, `Explore`, `Plan` and `claude` subagents without a model, and any subagent asking for opus/fable.
   - When an explicit opus/fable request is replaced, Claude gets a note (and is told not to retry on a stronger model). You get one toast per turn.
   - **Keeps the strong model when:** your last prompt asks for "opus" or "fable" ("don't use opus" doesn't count), or the agent's type/description contains a word from `keepStrongFor`.
   - Forks are left alone: they always inherit the parent model.
@@ -150,6 +150,8 @@ A handoff is rewritten by the model, so answered questions get asked again and p
 
 A session that resumes a handoff gets the record with it: deferred (do not start), open, closed, then your replies.
 
+A record follows the handoff file only through `handoff resume`. Writing a same-named handoff without resuming it starts that file on this conversation's own record, so unrelated work in one folder does not inherit it.
+
 - Stored in `token-diet/record/<id>.jsonl` inside your Claude Code config folder, never in a project.
 - It holds what you typed, up to 1000 characters per reply, plus the end of the answer you replied to. Delete the file to forget it, or set `record: false`.
 
@@ -176,9 +178,9 @@ It answers no questions for you: `AskUserQuestion` is refused, and the model is 
 |---|---|
 | Nothing unblocked is left | the model records *finished* |
 | You take over | typing a prompt, Esc during a turn, `/clear`, `/resume`, `off` |
-| It gets nowhere | 3 turns with no file written and no command run, or 2 unanswered handoff requests |
+| It gets nowhere | 3 turns with no file written and no command run, 2 unanswered handoff requests, or 3 cycles that each filled the context in one turn and wrote no file |
 | It reaches a cap | `autoMaxCycles`, or the weekly limit |
-| Something breaks | a refusal, 4 API errors in a row (retries after 1, 5 and 15 min), a clear or resume that fails |
+| Something breaks | a refusal, 4 API errors in a row (retries after 1, 5 and 15 min), a clear or resume that fails, a record that cannot be written |
 
 At the 5-hour limit it sleeps until the reset, then resumes from the handoff.
 
@@ -187,7 +189,7 @@ On stopping it writes a report to `token-diet/auto/<date>-<id>.md` in the config
 <details>
 <summary>Fine print</summary>
 
-- It waits for running agents and the main session's background Bash commands, with no time limit: a background command that never ends (a dev server) stalls it, and no report is written.
+- It waits for running agents and the main session's background Bash commands, with no time limit: a background command that never ends (a dev server) stalls it. After 60 minutes of waiting it writes the report and says so, and keeps waiting.
 - Auto mode needs the record.
 
 </details>

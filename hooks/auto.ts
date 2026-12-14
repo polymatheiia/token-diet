@@ -1,7 +1,18 @@
 // Auto mode's pure parts: what to do when the session is idle, and what a finished turn means.
 // No engine calls here.
 
-export type Auto = { goal: string; cycle: number; idleTurns: number; errors: number; handoffAsks: number }
+export type Auto = {
+  goal: string
+  cycle: number
+  idleTurns: number
+  errors: number
+  handoffAsks: number
+  // This cycle had room for a "continue"; this cycle wrote a file other than a handoff.
+  continued?: boolean
+  wrote?: boolean
+  // Cycles in a row, before this one, that did neither.
+  emptyCycles?: number
+}
 export type Facts = {
   now: number
   busy: boolean
@@ -24,9 +35,11 @@ export type Step =
 const RESET_MARGIN_MS = 60_000
 const IDLE_TURNS = 3
 const HANDOFF_ASKS = 2
+const EMPTY_CYCLES = 3
 const RETRY_MS = [60_000, 300_000, 900_000]
 
 const stop = (why: string): Step => ({ do: 'stop', why })
+const isEmptyCycle = (a: Auto) => a.continued !== true && a.wrote !== true
 
 export const decide = (a: Auto, f: Facts): Step => {
   if (f.weekBlocked) return stop('the weekly limit is reached')
@@ -36,13 +49,28 @@ export const decide = (a: Auto, f: Facts): Step => {
   if (a.idleTurns >= IDLE_TURNS) return stop(`${IDLE_TURNS} turns in a row changed no file and ran no command`)
   if (f.tokens < f.nudge) return { do: 'continue' }
   if (a.cycle >= f.maxCycles) return stop(`${f.maxCycles} cycles are done`)
-  if (!f.staleHandoff) return { do: 'resume' }
+  if (!f.staleHandoff) {
+    // Clearing again would repeat a cycle that had no room to work and left nothing behind.
+    if (isEmptyCycle(a) && (a.emptyCycles ?? 0) >= EMPTY_CYCLES - 1) {
+      return stop(`${EMPTY_CYCLES} cycles in a row filled the context in one turn and wrote no file`)
+    }
+    return { do: 'resume' }
+  }
   if (a.handoffAsks >= HANDOFF_ASKS) return stop(`no handoff was written after ${HANDOFF_ASKS} requests`)
   return { do: 'handoff' }
 }
 
 // After a clear and resume: the next cycle, with its counters fresh.
-export const resumed = (a: Auto): Auto => ({ ...a, cycle: a.cycle + 1, idleTurns: 0, errors: 0, handoffAsks: 0 })
+export const resumed = (a: Auto): Auto => ({
+  ...a,
+  cycle: a.cycle + 1,
+  idleTurns: 0,
+  errors: 0,
+  handoffAsks: 0,
+  emptyCycles: isEmptyCycle(a) ? (a.emptyCycles ?? 0) + 1 : 0,
+  continued: false,
+  wrote: false,
+})
 
 export const turnEnded = (
   a: Auto,

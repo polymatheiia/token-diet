@@ -40,6 +40,8 @@ const wantsStrong = (text: string) => STRONG.test(text.replace(NEGATED, ' '))
 const DOWNGRADE_TYPES = new Set(['general-purpose', 'Explore', 'Plan', 'claude'])
 const READS_AND_WRITES = new Set(['Read', 'Write', 'Edit'])
 const WRITES = new Set(['Write', 'Edit'])
+// Calls that change nothing: a handoff written before them still holds.
+const LOOKING: ReadonlySet<string> = new Set(['Read', 'Grep', 'Glob', 'ToolSearch', 'TodoWrite'])
 const MIN = 60_000
 const DAY = 24 * 60 * MIN
 const WEEK = 7 * DAY
@@ -209,7 +211,7 @@ async function autoHandoff($: EngineInterface, handoffFile: string, key: string,
     await $.fs.write(path, `${made.text}\n\n_Written by token-diet at the usage limit (${hhmm(new Date(now).toISOString())}), from the conversation; not reviewed, and the last step before the limit may be missing._\n`)
     await update($, handoffAtom, () => ({ path, at: tokens }))
     await update($, autoAtom, () => ({ key, path }))
-    if (keepRecord) await bind($, path)
+    if (keepRecord) await bind($, path, false)
     if (reply.usage !== undefined) {
       const model = await $.session.model()
       await update($, spentAtom, spent => addUsage(spent, { ...reply.usage, model }))
@@ -328,9 +330,10 @@ async function absolute($: EngineInterface, path: string) {
   }
 }
 
-// Ties a handoff file to a record. A handoff that already has one wins: this conversation takes it
-// over, moving in what it recorded before, so a resume carries on in the same record.
-async function bind($: EngineInterface, path: string) {
+// Ties a handoff file to a record. On a resume (`adopt`), or for a conversation the record already
+// lists, the file's record wins: this conversation takes it over, moving in what it recorded before.
+// Any other write is different work under the same file name: the file moves to this record.
+async function bind($: EngineInterface, path: string, adopt: boolean) {
   try {
     await serial(async () => {
       const key = `record:${await absolute($, path)}`
@@ -341,6 +344,17 @@ async function bind($: EngineInterface, path: string) {
         return
       }
       if (known === held.id) return
+      if (!adopt) {
+        const theirs = await loadRecord($, await recordFile($, known))
+        // Unreadable: leave the link as it is.
+        if (theirs === null) return
+        const { transcriptPath } = await $.session.info()
+        // A continued session has lost its state but keeps its transcript.
+        if (!transcriptPath || !theirs.transcripts.includes(transcriptPath)) {
+          await $.store.set(key, await recordId($))
+          return
+        }
+      }
       let mine: string[] = []
       if (held.id !== '' && held.mine.length > 0) {
         const own = await loadRecord($, await recordFile($, held.id))
@@ -513,7 +527,10 @@ async function offerResume($: EngineInterface, path: string, accepted: () => Pro
 const naming = (path: string) => (path.includes('<topic>') ? ' (replace <topic> with a 2-4 word slug)' : '')
 
 const TICK_MS = 10_000
+const WAIT_TELL_MS = 60 * MIN
 const AGENT_BUSY: readonly string[] = ['pending', 'running', 'waiting']
+
+type Downgrade = { asked: string | undefined; done: boolean }
 
 // One run of auto mode. It lives in module variables: a clear empties session state.
 type Loop = {
@@ -528,6 +545,9 @@ type Loop = {
   ticking: boolean
   retryAt: number
   sleepUntil: number | null
+  // Since when background work has held the loop, and whether that was reported.
+  waitingSince: number | null
+  waitTold: boolean
   timer: Timer
 }
 
@@ -551,7 +571,7 @@ const rules = (goal: string) =>
   `record it with ${RECORD_TOOL} (kind open) and carry on with work that does not depend on it. ` +
   `Do not start deferred items. When nothing unblocked is left, record kind finished.`
 
-async function autoReport($: EngineInterface, watch: Watch, loop: Loop, why: string) {
+async function autoReport($: EngineInterface, watch: Watch, loop: Loop, state: string, why: string) {
   let open: string[] = []
   let deferred: string[] = []
   let record = ''
@@ -570,7 +590,7 @@ async function autoReport($: EngineInterface, watch: Watch, loop: Loop, why: str
   return [
     '# token-diet auto mode',
     '',
-    `- stopped: ${why}`,
+    `- ${state}: ${why}`,
     `- cycles: ${loop.a.cycle}`,
     `- goal: ${loop.a.goal === '' ? 'none given' : loop.a.goal}`,
     `- handoff: ${watch.handoff?.path ?? 'none written'}`,
@@ -585,6 +605,12 @@ async function autoReport($: EngineInterface, watch: Watch, loop: Loop, why: str
   ].join('\n')
 }
 
+async function writeReport($: EngineInterface, watch: Watch, loop: Loop, state: string, why: string) {
+  const path = `${await configDir($)}/token-diet/auto/${ymd(await $.clock.now())}-${loop.id}.md`
+  await $.fs.write(path, await autoReport($, watch, loop, state, why))
+  return path
+}
+
 // Turns auto mode off and leaves the account of the run. Never rejects.
 async function stopAuto($: EngineInterface, watch: Watch, why: string) {
   const loop = watch.loop
@@ -595,8 +621,7 @@ async function stopAuto($: EngineInterface, watch: Watch, why: string) {
     await update($, loopAtom, () => 0)
   } catch {}
   try {
-    const path = `${await configDir($)}/token-diet/auto/${ymd(await $.clock.now())}-${loop.id}.md`
-    await $.fs.write(path, await autoReport($, watch, loop, why))
+    const path = await writeReport($, watch, loop, 'stopped', why)
     $.ui.toast(`Auto mode stopped: ${why}. Report: ${path}`)
     $.ui.log(`token-diet: auto mode stopped: ${why}. Report: ${path}`)
   } catch {
@@ -674,9 +699,26 @@ async function drive($: EngineInterface, watch: Watch, loop: Loop, o: Options) {
     loop.sleepUntil = step.until
     return
   }
-  if (step.do === 'wait' || now < loop.retryAt) return
+  if (step.do === 'wait') {
+    loop.waitingSince ??= now
+    if (loop.waitTold || now - loop.waitingSince < WAIT_TELL_MS) return
+    loop.waitTold = true
+    const why = 'still waiting after 60 minutes on background agents or commands'
+    try {
+      $.ui.toast(`Auto mode is ${why}. Report: ${await writeReport($, watch, loop, 'still running', why)}`)
+    } catch {
+      $.ui.toast(`Auto mode is ${why}. The report could not be written.`)
+    }
+    return
+  }
+  loop.waitingSince = null
+  loop.waitTold = false
+  if (now < loop.retryAt) return
   if (step.do === 'resume') return nextCycle($, watch, loop, held)
-  if (step.do === 'continue') return sendPrompt($, watch, loop, `${rules(loop.a.goal)} Continue the work.`)
+  if (step.do === 'continue') {
+    loop.a = { ...loop.a, continued: true }
+    return sendPrompt($, watch, loop, `${rules(loop.a.goal)} Continue the work.`)
+  }
   loop.a = { ...loop.a, handoffAsks: loop.a.handoffAsks + 1 }
   const path = await target($, o.handoffFile)
   return sendPrompt(
@@ -709,6 +751,8 @@ export const register: Register = (on, options) => {
     .filter(s => s !== '')
   let lastPrompt = ''
   let toldDowngrade = false
+  // Agent calls whose subagent gets the cheaper model, by tool call id.
+  const downgrades = new Map<string, Downgrade>()
   // Set while the handoff skill is in use and no file is held: the next tagged handoff read is a resume.
   let resuming = false
   // The automatic handoff in flight or done, by the windows over the limit: parallel tool calls
@@ -769,8 +813,12 @@ export const register: Register = (on, options) => {
       try {
         await $.tool.register({
           name: 'record',
+          // In the prompt's own tool list: behind ToolSearch the model does not call it.
+          isDeferred: false,
           description:
-            "Records what must survive a handoff and /clear. kind deferred: something put off, and until when. " +
+            "Call this whenever the user puts something off (later, not now, skip, after X) or you defer work, " +
+            "instead of noting it in a TODO or TASKS file, and for every question you leave waiting for the user. " +
+            "What it records survives a handoff and /clear. kind deferred: something put off, and until when. " +
             "open: a question waiting for the user. closed: ends a deferred or open entry; closes is its id and cites " +
             "is the id of a newer reply or answer of the user's that ends it. finished: nothing unblocked is left. " +
             "The user's replies and answers are recorded automatically.",
@@ -798,6 +846,8 @@ export const register: Register = (on, options) => {
         const loop = watch.loop
         if (loop !== null) {
           loop.awaiting = false
+          loop.waitingSince = null
+          loop.waitTold = false
           const ended = turnEnded(loop.a, { reason: e.reason, changed: loop.changed })
           loop.a = ended.auto
           loop.changed = false
@@ -842,6 +892,8 @@ export const register: Register = (on, options) => {
       ticking: false,
       retryAt: 0,
       sleepUntil: null,
+      waitingSince: null,
+      waitTold: false,
       timer: $.clock.every(TICK_MS, () => void tick($, watch, o)),
     }
     await update($, loopAtom, () => 1)
@@ -1067,6 +1119,13 @@ export const register: Register = (on, options) => {
     return { text: `${ran.text}\n\n[token-diet] This session's handoff file: ${path}${naming(path)}.` }
   })
 
+  on('agent.spawn', async ($, e, next) => {
+    const held = downgrades.get(e.tool_use_id)
+    if (held === undefined || e.fork || e.resume !== undefined || e.workflow !== undefined) return next(e)
+    held.done = true
+    return next({ ...e, model: o.subagentModel })
+  }).catch(($, e, next) => next(e))
+
   on('tool.call', async ($, e, next) => {
     if (asking && e.tool === 'AskUserQuestion') return next(e)
     if (watch.loop !== null && e.tool === 'AskUserQuestion') {
@@ -1092,6 +1151,8 @@ export const register: Register = (on, options) => {
         if (input.kind === 'finished' && watch.loop !== null) watch.loop.finished = true
         return { result: `Recorded ${wrote.id}.` } as never
       }
+      // Without the record a run cannot end itself or keep its open questions.
+      if (wrote.isDisk) await stopAuto($, watch, 'the record cannot be written')
       const hint = input.kind === 'closed' ? ` Latest replies: ${(await recentReplies($)) || 'none'}.` : ''
       return { deny: `[token-diet] Not recorded: ${wrote.error}.${hint}` }
     }
@@ -1105,7 +1166,7 @@ export const register: Register = (on, options) => {
       recent.push(line)
       if (recent.length > 6) recent.shift()
       // Work after the handoff write is not in the handoff: clearing now would lose it.
-      if (e.tool !== 'Read') {
+      if (!LOOKING.has(e.tool)) {
         offer = null
         watch.work += 1
       }
@@ -1174,24 +1235,29 @@ export const register: Register = (on, options) => {
     }
 
     // Subagent model: keep agents off Opus/Fable unless the user asked for them or allow-listed them.
-    let input = e
-    let replaced: string | undefined
+    // It is set at agent.spawn: rewriting this call's input gets it refused in auto permission mode.
+    let downgrade: Downgrade | undefined
     if (e.tool === 'Agent' && o.subagentModel !== 'off' && !wantsStrong(lastPrompt)) {
       const type = e.subagent_type ?? 'general-purpose'
       const label = `${type} ${e.description ?? ''}`.toLowerCase()
       const asksStrong = typeof e.model === 'string' && STRONG.test(e.model)
       const kept = keep.some(word => label.includes(word))
       if (type !== 'fork' && !kept && (asksStrong || (e.model === undefined && DOWNGRADE_TYPES.has(type)))) {
-        input = { ...e, model: o.subagentModel as 'sonnet' | 'haiku' }
-        if (asksStrong) replaced = e.model
+        downgrade = { asked: asksStrong ? e.model : undefined, done: false }
+        downgrades.set(e.tool_use_id, downgrade)
       }
     }
 
-    const ran = await next(input)
+    const ran = await next(e)
+    if (downgrade !== undefined) downgrades.delete(e.tool_use_id)
+    const replaced = downgrade?.done === true ? downgrade.asked : undefined
     if (ran.deny !== undefined) return ran
     // A command that failed still ran: it counts as work for auto mode's idle check.
     if (watch.loop !== null && (WRITES.has(e.tool) || e.tool === 'NotebookEdit' || e.tool === 'Bash')) watch.loop.changed = true
     if (ran.isError === true) return ran
+    if (watch.loop !== null && (WRITES.has(e.tool) || e.tool === 'NotebookEdit') && !(path !== '' && isHandoffPath(path, o.handoffFile))) {
+      watch.loop.a = { ...watch.loop.a, wrote: true }
+    }
     if (main && e.tool === 'Bash') {
       const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
       if (id !== undefined) watch.bash.add(id)
@@ -1213,7 +1279,7 @@ export const register: Register = (on, options) => {
           resume.seen.add(opened)
           // A resume that names the file says which record this conversation carries on: take it
           // over first, so what was said since the clear is in what is read back.
-          if (resume.path !== '') await bind($, opened)
+          if (resume.path !== '') await bind($, opened, true)
           const text = await recordFor($, opened)
           if (text !== '') extra.push(text)
         }
@@ -1246,7 +1312,11 @@ export const register: Register = (on, options) => {
       if (path !== '' && READS_AND_WRITES.has(e.tool) && (await isOwnHandoff($, path, o.handoffFile))) {
         const wrote = WRITES.has(e.tool)
         await update($, handoffAtom, held => ({ path, at: wrote ? (snap?.tokens ?? 0) : (held?.at ?? 0) }))
-        if (keepRecord) await bind($, path)
+        if (keepRecord) {
+          // A read links nothing unless it is the resume's own.
+          const resumedHere = resume !== null && resume.seen.has(await absolute($, path))
+          if (wrote || resumedHere) await bind($, path, resumedHere)
+        }
         if (wrote) watch.handoff = { path, work: mark }
         const tokens = snap?.tokens ?? 0
         // Not for a conversation that has grown less than FRESH_TOKENS since the start (a resumed one
@@ -1259,7 +1329,7 @@ export const register: Register = (on, options) => {
         // handoff skill (an orchestrator checking a peer) adopts nothing.
         resuming = false
         await update($, handoffAtom, held => held ?? { path, at: 0 })
-        if (keepRecord) await bind($, path)
+        if (keepRecord) await bind($, path, true)
       }
       // Deliver queued notes mid-turn, on the main loop only.
       const notes = await read($, notesAtom)

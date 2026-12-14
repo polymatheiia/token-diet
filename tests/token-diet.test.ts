@@ -41,16 +41,27 @@ test('at the hard limit only the handoff file can be written', async ($, on) => 
   expect(ran).toEqual(['Write', 'Write'])
 })
 
+// The engine raises agent.spawn inside the Agent call: the model is decided there, and the call's
+// own input stays as the permission check saw it.
+const spawnRig = ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) => {
+  const seen = { asked: [] as (string | undefined)[], ran: [] as (string | undefined)[] }
+  on('agent.spawn', (_, e) => (seen.ran.push(e.model), { model: e.model ?? 'inherit', agentId: 'a1' }))
+  on('tool.call', async (_, e) => {
+    if (e.tool === 'Agent') {
+      seen.asked.push(e.model)
+      await $.agent.spawn({ prompt: e.prompt, description: e.description, subagentType: e.subagent_type ?? 'general-purpose', model: e.model, tool_use_id: e.tool_use_id } as never)
+    }
+    return { result: {} }
+  })
+  return seen
+}
+
 test('general subagents are moved to sonnet unless the prompt names opus', async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.prompt.submit(typed('build the lanes'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p' })
@@ -60,7 +71,20 @@ test('general subagents are moved to sonnet unless the prompt names opus', async
   await $.prompt.submit(typed('review this with opus please'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'opus' })
 
-  expect(models).toEqual(['sonnet', 'sonnet', undefined, 'opus'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', undefined, 'opus'])
+})
+
+test('the model changes at the spawn, never in the Agent call, and only for Agent calls', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  on('ui.toast', () => ({ value: undefined }))
+  const seen = spawnRig($, on)
+
+  await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p' })
+  await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'fable' })
+  await $.agent.spawn({ prompt: 'another plugin starts one', subagentType: 'general-purpose' } as never)
+
+  expect(seen.asked).toEqual([undefined, 'fable'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', undefined])
 })
 
 test('crossing the context threshold queues one note, delivered once', async ($, on) => {
@@ -123,15 +147,11 @@ test('at the hard limit a subagent is told to stop, not to write the handoff', a
 })
 
 test('an explicit strong model is downgraded with a note; a negated mention is no opt-in', async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.prompt.submit(typed("run the branch review, don't use opus"))
   const explicit = await $.tool.call({ tool: 'Agent', description: 'Branch review', prompt: 'p', model: 'fable' })
@@ -142,25 +162,21 @@ test('an explicit strong model is downgraded with a note; a negated mention is n
   await $.prompt.submit(typed('use opus for the review, not fable'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'opus' })
 
-  expect(models).toEqual(['sonnet', 'sonnet', 'sonnet', 'opus'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', 'sonnet', 'opus'])
   expect(notes(explicit)).toContain('ran on sonnet, not fable')
   expect(notes(explicit)).toContain('Do not retry')
   expect(notes(plain)).toBe('')
 })
 
 test('keepStrongFor leaves matching agents on the model they asked for', { options: { keepStrongFor: 'security, branch review' } }, async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.tool.call({ tool: 'Agent', description: 'Branch review of #12', prompt: 'p', model: 'fable' })
   await $.tool.call({ tool: 'Agent', description: 'Fix lane', prompt: 'p', model: 'opus' })
-  expect(models).toEqual(['fable', 'sonnet'])
+  expect(seen.ran).toEqual(['fable', 'sonnet'])
 })
 
 test('past the spawn gate the main loop cannot start agents until the handoff is written', async ($, on) => {
@@ -347,7 +363,7 @@ test('a narrow band wraps by whole segments, and a wide one stays on one row', a
 })
 
 // A config folder in memory: what the plugin wrote, by path.
-const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, there?: RegExp) => {
+const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, there?: RegExp, refuses?: RegExp) => {
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CONFIG_DIR' ? '/cfg' : undefined }))
   on('fs.exists', (_, e) => ({ value: e.path in files || (there?.test(e.path) ?? false) }))
   on('fs.read', (_, e) => {
@@ -356,6 +372,7 @@ const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, t
     return { value: text }
   })
   on('fs.write', (_, e) => {
+    if (refuses?.test(e.path)) throw new Error('EACCES')
     files[e.path] = e.text
     return { value: undefined }
   })
@@ -1227,6 +1244,21 @@ test('reading a handoff on resume brings its record, once', async ($, on) => {
   expect(parseRecord(files[OLD] ?? '').entries.map(e => e.text)).toEqual(['in memory only', 'carry on please', 'and then this'])
 })
 
+test('a write that did not resume from a handoff does not take over its record', async ($, on) => {
+  const files: Record<string, string> = oldFiles()
+  const seen = recordRig(on, files, oldStore)
+
+  await $.prompt.submit(typed('a different piece of work'))
+  await $.tool.call({ tool: 'Read', file_path: HANDOFF })
+  await $.tool.call(writeHandoff())
+  await $.prompt.submit(typed('and its second reply'))
+
+  expect(parseRecord(files[OLD] ?? '').entries.map(e => e.text)).toEqual(['in memory only'])
+  const own = recordFiles(files).find(p => p !== OLD) ?? ''
+  expect(parseRecord(files[own] ?? '').entries.map(e => e.text)).toEqual(['a different piece of work', 'and its second reply'])
+  expect(seen.sets).toEqual([[`record:${HANDOFF}`, own.replace(/^.*\/|\.jsonl$/g, '')]])
+})
+
 test('the Skill tool resumes too, and reading a handoff otherwise brings nothing', async ($, on) => {
   recordRig(on, oldFiles(), oldStore)
 
@@ -1271,6 +1303,18 @@ test('record false records nothing and registers no tool', { options: { record: 
 
   expect(tools).toEqual([])
   expect(recordFiles(files)).toEqual([])
+})
+
+test('the record tool is in the prompt list, not behind ToolSearch', async ($, on) => {
+  const specs: { isDeferred?: boolean }[] = []
+  mock.clock(on, { now: T0 })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (specs.push(e), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+
+  expect(specs.map(spec => spec.isDeferred)).toEqual([false])
 })
 
 test('the record tool is registered at session start', async ($, on) => {
@@ -1329,10 +1373,10 @@ test('a refused clear runs nothing, and a resume that never starts is reported',
 
 // Auto mode. The engine beneath: what was submitted and cleared, and a config folder in memory.
 const GOAL = 'finish the parser'
-const autoRig = (on: Parameters<TestBody>[1]) => {
+const autoRig = (on: Parameters<TestBody>[1], refuses?: RegExp) => {
   const seen = { asked: [] as string[], submits: [] as string[], loads: [] as string[], toasts: [] as string[], agents: [] as { id: string; status: string }[] }
   const clock = mock.clock(on, { now: T0 })
-  const files = disk(on)
+  const files = disk(on, {}, undefined, refuses)
   const kept = new Map<string, unknown>()
   on('store.get', (_, e) => ({ value: kept.get(e.key) }))
   on('store.set', (_, e) => (kept.set(e.key, e.value), { value: undefined }))
@@ -1534,6 +1578,48 @@ test('finished stops it, and the report lists what is open and deferred', async 
   expect(report()).toContain('which licence?')
   expect(report()).toContain('publishing, until the owner says')
   expect(report()).toContain('cycles: 1')
+})
+
+test('a record that cannot be written stops auto mode', async ($, on) => {
+  const { sent, report, tick } = autoRig(on, /\/token-diet\/record\//)
+  await $.command.run(go())
+  await tick()
+  await $.tool.call(record({ kind: 'finished', text: 'all done' }))
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('record cannot be written')
+})
+
+test('looking around after the handoff write does not make it out of date', async ($, on) => {
+  const { seen, sent, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'ToolSearch', query: 'select:x' } as never)
+  await $.tool.call({ tool: 'Grep', pattern: 'x' } as never)
+  await $.tool.call({ tool: 'Glob', pattern: '*' } as never)
+  await $.tool.call({ tool: 'TodoWrite', todos: [] } as never)
+  await tick()
+  expect(sent()).toEqual([])
+  expect(seen.loads).toEqual(['[]'])
+})
+
+test('a wait of an hour leaves a report and keeps waiting', async ($, on) => {
+  const { seen, clock, sent, report, tick } = autoRig(on)
+  seen.agents = [{ id: 'a1', status: 'running' }]
+  await $.command.run(go())
+  await clock.advance(59 * MIN)
+  expect(report()).toBe('')
+  await clock.advance(2 * MIN)
+  expect(report()).toContain('still waiting')
+  await clock.advance(10 * MIN)
+  expect(seen.toasts.filter(t => t.includes('waiting')).length).toBe(1)
+  expect(sent()).toEqual([])
+  seen.agents = []
+  await tick()
+  expect(sent().length).toBe(1)
 })
 
 test('the band shows auto mode and its cycle', async ($, on) => {

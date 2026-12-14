@@ -30,5 +30,20 @@ test('API errors back off then stop; refusal and abort stop', async () => {
 })
 
 test('a resume starts the next cycle with fresh counters', async () => {
-  expect(resumed({ ...a, goal: 'g', idleTurns: 2, errors: 1, handoffAsks: 2 })).toEqual({ goal: 'g', cycle: 2, idleTurns: 0, errors: 0, handoffAsks: 0 })
+  expect(resumed({ ...a, goal: 'g', idleTurns: 2, errors: 1, handoffAsks: 2 })).toMatchObject({ goal: 'g', cycle: 2, idleTurns: 0, errors: 0, handoffAsks: 0 })
+})
+
+test('three cycles with no room to continue and no file written stop the run', async () => {
+  const full = { ...f, tokens: 160_000 }
+  let x = a
+  for (const _ of [1, 2]) {
+    expect(decide(x, full).do).toBe('resume')
+    x = resumed(x)
+  }
+  expect(decide(x, full).do).toBe('stop')
+  // A file written, or a "continue" that still had room, ends the count.
+  for (const busy of [{ wrote: true }, { continued: true }]) {
+    expect(decide({ ...x, ...busy }, full).do).toBe('resume')
+    expect(resumed({ ...x, ...busy })).toMatchObject({ emptyCycles: 0, wrote: false, continued: false })
+  }
 })
