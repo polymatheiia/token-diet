@@ -237,7 +237,7 @@ test('API errors back off then stop; refusal and abort stop', async () => {
 **Files:**
 - Modify: `README.md`, `.claude-plugin/plugin.json` (version `0.7.0`, description)
 
-- [ ] **Step 1: Document** the record, `/token-diet-auto`, both options, and what an overnight run needs: auto permission mode, a machine that does not suspend (`systemd-inhibit --what=sleep:idle claude`), a terminal left open.
+- [ ] **Step 1: Document** the record, `/token-diet-auto`, both options, and what an overnight run needs: auto permission mode, a machine that does not suspend (`systemd-inhibit --what=sleep:idle:handle-lid-switch claude`; without `handle-lid-switch`, closing the lid still suspends), a terminal left open.
 - [ ] **Step 2: Live run** from a folder other than `~`, `contextNudgeTokens` lowered, three cycles, with one answered question and one deferred item. Pass: after cycle 3 neither is asked again nor started. Save the report path in the commit message.
 - [ ] **Step 3: Run** `claude plugin test . && claude plugin validate .` Expected: all pass.
 - [ ] **Step 4: Commit** `git commit -m "docs: 0.7.0, the record and auto mode"`. Publishing waits for the owner.

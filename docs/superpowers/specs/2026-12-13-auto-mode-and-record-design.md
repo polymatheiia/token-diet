@@ -106,17 +106,25 @@ approval.
 cycles, the stop reason, open questions and deferred items. It shows the path in a
 notification.
 
-## To verify before building
+## Verified before building (spike, 2026-12-13/14)
 
-The type definitions suggest these work. None has been run.
-
-1. A timer callback can clear the conversation and submit a resume while idle.
-2. Module variables, `$.state` and timers survive `$.session.load({ messages: [] })`.
-3. What happens to background agents and commands on a clear.
-4. A mod-registered tool works, and can be exempted from the 95% block.
-5. A timer still fires after hours of waiting.
-
-A failure in 1 or 2 changes the design of the loop. Check these first.
+1. **Yes.** A timer callback cleared the conversation with `$.session.load({ messages: [] })`
+   and submitted a prompt while idle. The clear starts a new session id and transcript.
+2. **Partly.** Module variables and `$.clock.every` survive the clear. `$.state` does not:
+   it is per session and reads empty afterwards. So the loop keeps its own state (on/off,
+   goal, cycle, counters, handoff path) in module variables. A hot reload of the mod
+   drops them and stops auto mode.
+3. A background agent and a background Bash command both survived the clear, and their
+   notifications arrived in the new session. `$.agent.list()` lists the agent, not the
+   Bash command. An agent waiting on its own background job showed `status: 'waiting'`
+   with `taskStatus: 'completed'`, so `taskStatus` alone does not mean finished. Bash
+   commands must be tracked from the tool result's `backgroundTaskId` and the
+   `<task-notification>` prompt.
+4. **Yes** for calling and answering a registered tool through a `tool.call` hook. The
+   95% exemption is left to the tests.
+5. **Yes, with a limit.** The timer ran about 25 idle minutes, stopped during 12 hours of
+   suspend and fired on wake. A longer wait while awake is left to the first overnight run.
+   Deadlines must be compared with the wall clock, not counted in ticks.
 
 ## Testing
 
