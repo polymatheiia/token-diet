@@ -11,6 +11,8 @@ declare module 'claude-code' {
   interface PluginState {
     'token-diet': {
       snap: Snap | null
+      /** Auto mode's cycle for the band; 0 while it is off. */
+      loop: number
       notes: string[]
       ctxStep: number
       softFired: string[]
@@ -31,6 +33,8 @@ declare module 'claude-code' {
       start: number
       /** Advisor calls (a server tool) since the last usage-log line. */
       adv: number
+      /** The record this conversation writes to ('' until first needed), and the ids it added there. */
+      record: { id: string; mine: string[] }
     }
   }
 }

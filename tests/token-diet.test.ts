@@ -3,7 +3,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import { packRows } from '../hooks/band'
 import { SLIM_BLOCK_MAX } from '../hooks/breakdown'
-import { startResume } from '../hooks/resume'
+import { parseRecord } from '../hooks/record'
+import { clearThenResume, startResume } from '../hooks/resume'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
 const MIN = 60_000
@@ -40,16 +41,27 @@ test('at the hard limit only the handoff file can be written', async ($, on) => 
   expect(ran).toEqual(['Write', 'Write'])
 })
 
+// The engine raises agent.spawn inside the Agent call: the model is decided there, and the call's
+// own input stays as the permission check saw it.
+const spawnRig = ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) => {
+  const seen = { asked: [] as (string | undefined)[], ran: [] as (string | undefined)[] }
+  on('agent.spawn', (_, e) => (seen.ran.push(e.model), { model: e.model ?? 'inherit', agentId: 'a1' }))
+  on('tool.call', async (_, e) => {
+    if (e.tool === 'Agent') {
+      seen.asked.push(e.model)
+      await $.agent.spawn({ prompt: e.prompt, description: e.description, subagentType: e.subagent_type ?? 'general-purpose', model: e.model, tool_use_id: e.tool_use_id } as never)
+    }
+    return { result: {} }
+  })
+  return seen
+}
+
 test('general subagents are moved to sonnet unless the prompt names opus', async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.prompt.submit(typed('build the lanes'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p' })
@@ -59,7 +71,20 @@ test('general subagents are moved to sonnet unless the prompt names opus', async
   await $.prompt.submit(typed('review this with opus please'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'opus' })
 
-  expect(models).toEqual(['sonnet', 'sonnet', undefined, 'opus'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', undefined, 'opus'])
+})
+
+test('the model changes at the spawn, never in the Agent call, and only for Agent calls', async ($, on) => {
+  mock.clock(on, { now: T0 })
+  on('ui.toast', () => ({ value: undefined }))
+  const seen = spawnRig($, on)
+
+  await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p' })
+  await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'fable' })
+  await $.agent.spawn({ prompt: 'another plugin starts one', subagentType: 'general-purpose' } as never)
+
+  expect(seen.asked).toEqual([undefined, 'fable'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', undefined])
 })
 
 test('crossing the context threshold queues one note, delivered once', async ($, on) => {
@@ -122,15 +147,11 @@ test('at the hard limit a subagent is told to stop, not to write the handoff', a
 })
 
 test('an explicit strong model is downgraded with a note; a negated mention is no opt-in', async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.prompt.submit(typed("run the branch review, don't use opus"))
   const explicit = await $.tool.call({ tool: 'Agent', description: 'Branch review', prompt: 'p', model: 'fable' })
@@ -141,25 +162,21 @@ test('an explicit strong model is downgraded with a note; a negated mention is n
   await $.prompt.submit(typed('use opus for the review, not fable'))
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p', model: 'opus' })
 
-  expect(models).toEqual(['sonnet', 'sonnet', 'sonnet', 'opus'])
+  expect(seen.ran).toEqual(['sonnet', 'sonnet', 'sonnet', 'opus'])
   expect(notes(explicit)).toContain('ran on sonnet, not fable')
   expect(notes(explicit)).toContain('Do not retry')
   expect(notes(plain)).toBe('')
 })
 
 test('keepStrongFor leaves matching agents on the model they asked for', { options: { keepStrongFor: 'security, branch review' } }, async ($, on) => {
-  const models: (string | undefined)[] = []
   mock.clock(on, { now: T0 })
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('ui.toast', () => ({ value: undefined }))
-  on('tool.call', (_, e) => {
-    if (e.tool === 'Agent') models.push(e.model)
-    return { result: {} }
-  })
+  const seen = spawnRig($, on)
 
   await $.tool.call({ tool: 'Agent', description: 'Branch review of #12', prompt: 'p', model: 'fable' })
   await $.tool.call({ tool: 'Agent', description: 'Fix lane', prompt: 'p', model: 'opus' })
-  expect(models).toEqual(['fable', 'sonnet'])
+  expect(seen.ran).toEqual(['fable', 'sonnet'])
 })
 
 test('past the spawn gate the main loop cannot start agents until the handoff is written', async ($, on) => {
@@ -346,7 +363,7 @@ test('a narrow band wraps by whole segments, and a wide one stays on one row', a
 })
 
 // A config folder in memory: what the plugin wrote, by path.
-const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, there?: RegExp) => {
+const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, there?: RegExp, refuses?: RegExp) => {
   on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_CONFIG_DIR' ? '/cfg' : undefined }))
   on('fs.exists', (_, e) => ({ value: e.path in files || (there?.test(e.path) ?? false) }))
   on('fs.read', (_, e) => {
@@ -355,6 +372,7 @@ const disk = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, t
     return { value: text }
   })
   on('fs.write', (_, e) => {
+    if (refuses?.test(e.path)) throw new Error('EACCES')
     files[e.path] = e.text
     return { value: undefined }
   })
@@ -1106,4 +1124,519 @@ test('if the prompt box cannot take it either, the toast gives the command', asy
   expect(seen.toasts.length).toBe(1)
   expect(seen.toasts[0]).toContain(`/token-diet:handoff resume ${HANDOFF}`)
   expect(seen.toasts[0]).not.toContain('Enter')
+})
+
+// The record: what the user said and what was put off, kept outside the handoff.
+const turn = (answer: string, agentId?: string) => ({ answer, durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' as const, ...(agentId === undefined ? {} : { agentId }) })
+
+const recordRig = (on: Parameters<TestBody>[1], files: Record<string, string> = {}, stored: Record<string, unknown> = {}) => {
+  const seen = { toasts: [] as string[], sets: [] as [string, unknown][], ran: [] as string[] }
+  mock.clock(on, { now: T0 })
+  disk(on, files)
+  const kept = new Map(Object.entries(stored))
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => (seen.sets.push([e.key, e.value]), kept.set(e.key, e.value), { value: undefined }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } as never }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('ui.toast', (_, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('command.run', () => ({}))
+  on('tool.call', (_, e) => {
+    seen.ran.push(e.tool)
+    if (e.tool !== 'AskUserQuestion') return { result: {} }
+    return { result: { questions: e.questions, answers: { [e.questions[0]?.question ?? '']: 'B' } } }
+  })
+  return seen
+}
+
+const recordFiles = (files: Record<string, string>) => Object.keys(files).filter(p => p.startsWith('/cfg/token-diet/record/'))
+const entries = (files: Record<string, string>) => parseRecord(files[recordFiles(files)[0] ?? ''] ?? '').entries
+const record = (input: Record<string, unknown>, agentId?: string) => ({ tool: 'mcp__token-diet__record', ...input, ...(agentId === undefined ? {} : { agentId }) }) as never
+
+test('a typed reply is recorded with the message it answered', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.turn.complete(turn('Halt the file?'))
+  await $.prompt.submit(typed('yes, in memory only'))
+
+  expect(recordFiles(files).length).toBe(1)
+  expect(entries(files)).toEqual([{ id: 'R1', t: T0, kind: 'reply', text: 'yes, in memory only', asked: 'Halt the file?' }])
+  expect(files[recordFiles(files)[0] ?? '']).toContain('/t/s.jsonl')
+})
+
+test('commands, meta and subagent turns record nothing', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.turn.complete(turn('Q?'))
+  await $.turn.complete(turn('from a subagent', 'a1'))
+  await $.prompt.submit({ ...typed('/clear'), command: { name: 'clear', args: '' } } as never)
+  await $.prompt.submit({ ...typed('a reminder'), isMeta: true })
+  await $.prompt.submit({ text: 'from a plugin', wait: false, origin: { kind: 'task-notification' } })
+  expect(recordFiles(files)).toEqual([])
+
+  await $.prompt.submit(typed('ok'))
+  expect(entries(files).map(e => [e.text, e.asked])).toEqual([['ok', 'Q?']])
+})
+
+test('an AskUserQuestion choice is recorded', async ($, on) => {
+  const files: Record<string, string> = {}
+  recordRig(on, files)
+
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Which one?', header: 'h', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }] })
+
+  expect(entries(files)).toEqual([{ id: 'R1', t: T0, kind: 'answer', text: 'B', asked: 'Which one?' }])
+})
+
+test('the record tool works at the hard limit, refuses a subagent and never writes the user\'s words', async ($, on) => {
+  const files: Record<string, string> = {}
+  const seen = recordRig(on, files)
+  await $.session.measure(measure(50_000, 96))
+
+  const ok = await $.tool.call(record({ kind: 'deferred', text: 'db encryption until July' }))
+  expect(why(ok)).toBe('')
+  expect((await $.tool.call(record({ kind: 'open', text: 'x' }, 'a1'))).deny).toBeDefined()
+  expect((await $.tool.call(record({ kind: 'reply', text: 'do it' }))).deny).toBeDefined()
+  expect((await $.tool.call(record({ kind: 'closed', text: 'done', closes: 'R1', cites: 'R1' }))).deny).toContain('newer')
+  expect(entries(files).map(e => e.kind)).toEqual(['deferred'])
+  expect(seen.ran).toEqual([])
+})
+
+test('the record cannot be edited', async ($, on) => {
+  const seen = recordRig(on)
+  const path = '/cfg/token-diet/record/2026-11-21-0a1b2c3d.jsonl'
+
+  expect((await $.tool.call({ tool: 'Write', file_path: path, content: 'x' })).deny).toContain('mcp__token-diet__record')
+  expect((await $.tool.call({ tool: 'Edit', file_path: path, old_string: 'a', new_string: 'b' })).deny).toBeDefined()
+  expect(seen.ran).toEqual([])
+})
+
+test('writing a handoff maps it to the record', async ($, on) => {
+  const files: Record<string, string> = {}
+  const seen = recordRig(on, files)
+
+  await $.prompt.submit(typed('keep it in memory'))
+  await $.tool.call(writeHandoff())
+
+  const id = (recordFiles(files)[0] ?? '').replace(/^.*\/|\.jsonl$/g, '')
+  expect(seen.sets).toContainEqual([`record:${HANDOFF}`, id])
+})
+
+const OLD = '/cfg/token-diet/record/2026-11-20-aaaaaaaa.jsonl'
+const oldFiles = () => ({ [OLD]: `${JSON.stringify({ id: 'R1', t: 1, kind: 'reply', text: 'in memory only' })}\n` })
+const oldStore = { [`record:${HANDOFF}`]: '2026-11-20-aaaaaaaa' }
+
+test('reading a handoff on resume brings its record, once', async ($, on) => {
+  const files: Record<string, string> = oldFiles()
+  recordRig(on, files, oldStore)
+
+  await $.prompt.submit(typed('carry on please'))
+  await $.command.run(slash('token-diet:handoff', `resume ${HANDOFF}`))
+  const first = notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))
+  expect(first).toContain('in memory only')
+  expect(first).toContain('carry on please')
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+
+  // This conversation now writes into that record, and what it said before the resume moved there.
+  await $.prompt.submit(typed('and then this'))
+  expect(parseRecord(files[OLD] ?? '').entries.map(e => e.text)).toEqual(['in memory only', 'carry on please', 'and then this'])
+})
+
+test('a write that did not resume from a handoff does not take over its record', async ($, on) => {
+  const files: Record<string, string> = oldFiles()
+  const seen = recordRig(on, files, oldStore)
+
+  await $.prompt.submit(typed('a different piece of work'))
+  await $.tool.call({ tool: 'Read', file_path: HANDOFF })
+  await $.tool.call(writeHandoff())
+  await $.prompt.submit(typed('and its second reply'))
+
+  expect(parseRecord(files[OLD] ?? '').entries.map(e => e.text)).toEqual(['in memory only'])
+  const own = recordFiles(files).find(p => p !== OLD) ?? ''
+  expect(parseRecord(files[own] ?? '').entries.map(e => e.text)).toEqual(['a different piece of work', 'and its second reply'])
+  expect(seen.sets).toEqual([[`record:${HANDOFF}`, own.replace(/^.*\/|\.jsonl$/g, '')]])
+})
+
+test('the Skill tool resumes too, and reading a handoff otherwise brings nothing', async ($, on) => {
+  recordRig(on, oldFiles(), oldStore)
+
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+  await $.tool.call({ tool: 'Skill', skill: 'token-diet:handoff', args: `resume ${HANDOFF}` })
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toContain('in memory only')
+
+  await $.turn.complete(turn('done'))
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toBe('')
+})
+
+test('an unwritable record does not stop the session', async ($, on) => {
+  const toasts: string[] = []
+  mock.clock(on, { now: T0 })
+  mock.store(on)
+  on('env.get', () => ({ value: '/cfg' }))
+  on('fs.exists', () => ({ value: false }))
+  on('fs.read', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.write', () => {
+    throw new Error('EACCES')
+  })
+  on('ui.toast', (_, e) => (toasts.push(e.text), { value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+
+  expect((await $.prompt.submit(typed('one'))).text).toBe('one')
+  expect((await $.prompt.submit(typed('two'))).text).toBe('two')
+  expect(toasts.length).toBe(1)
+})
+
+test('record false records nothing and registers no tool', { options: { record: false } }, async ($, on) => {
+  const files: Record<string, string> = {}
+  const tools: string[] = []
+  recordRig(on, files)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (tools.push(e.name), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+  await $.prompt.submit(typed('hello'))
+
+  expect(tools).toEqual([])
+  expect(recordFiles(files)).toEqual([])
+})
+
+test('the record tool is in the prompt list, not behind ToolSearch', async ($, on) => {
+  const specs: { isDeferred?: boolean }[] = []
+  mock.clock(on, { now: T0 })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (specs.push(e), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+
+  expect(specs.map(spec => spec.isDeferred)).toEqual([false])
+})
+
+test('the record tool is registered at session start', async ($, on) => {
+  const tools: string[] = []
+  mock.clock(on, { now: T0 })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined as never }))
+  on('tool.register', (_, e) => (tools.push(e.name), { value: { tool: e.name } as never }))
+
+  await $.session.start({ cwd: '/repo' } as never)
+
+  expect(tools).toEqual(['record'])
+})
+
+// The plugin's own command.run skips its own hooks, so the one-click resume marks itself.
+test('the one-click clear and resume brings the record too', async ($, on) => {
+  resumeRig(on, () => 'Clear and resume')
+  disk(on, oldFiles())
+  on('store.get', (_, e) => ({ value: e.key === `record:${HANDOFF}` ? '2026-11-20-aaaaaaaa' : undefined }))
+  on('store.set', () => ({ value: undefined }))
+
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(50_000, 10))
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+
+  expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toContain('in memory only')
+})
+
+test('after a clear the session is marked, then resumed', async () => {
+  const { seen, io } = resumeIO(() => true)
+  const order: string[] = []
+  const done = await clearThenResume(
+    {
+      ...io,
+      run: async args => (order.push('run'), io.run(args)),
+      clear: async () => (order.push('clear'), true),
+      cleared: async () => void order.push('mark'),
+    },
+    HANDOFF,
+  )
+  expect(done).toBe(true)
+  expect(order).toEqual(['clear', 'mark', 'run'])
+  expect(seen.runs).toEqual([`resume ${HANDOFF}`])
+})
+
+test('a refused clear runs nothing, and a resume that never starts is reported', async () => {
+  for (const clear of [async () => false, async () => Promise.reject(new Error('on hold'))]) {
+    const { seen, io } = resumeIO(() => true)
+    expect(await clearThenResume({ ...io, clear, cleared: async () => {} }, HANDOFF)).toBe(false)
+    expect(seen.runs).toEqual([])
+  }
+  const { io } = resumeIO(() => false)
+  expect(await clearThenResume({ ...io, clear: async () => true, cleared: async () => {} }, HANDOFF)).toBe(false)
+})
+
+// Auto mode. The engine beneath: what was submitted and cleared, and a config folder in memory.
+const GOAL = 'finish the parser'
+const autoRig = (on: Parameters<TestBody>[1], refuses?: RegExp) => {
+  const seen = { asked: [] as string[], submits: [] as string[], loads: [] as string[], toasts: [] as string[], agents: [] as { id: string; status: string }[] }
+  const clock = mock.clock(on, { now: T0 })
+  const files = disk(on, {}, undefined, refuses)
+  const kept = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => (kept.set(e.key, e.value), { value: undefined }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } as never }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('session.load', (_, e) => (seen.loads.push(JSON.stringify(e.messages)), { skip: 'on hold' }))
+  on('agent.list', () => ({ value: seen.agents as never }))
+  on('ui.toast', (_, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => (seen.submits.push(e.text), { text: e.text, context: e.context }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('command.run', () => ({}))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'AskUserQuestion') {
+      seen.asked.push(e.questions[0]?.question ?? '')
+      return { result: { questions: e.questions, answers: {} } }
+    }
+    return { result: e.tool === 'Bash' && e.command === 'serve' ? { backgroundTaskId: 'b1' } : {} }
+  })
+  // The prompts auto mode sent, not the ones the test typed.
+  const sent = () => seen.submits.filter(t => t.startsWith('[token-diet auto]'))
+  const report = () => Object.entries(files).find(([path]) => path.startsWith('/cfg/token-diet/auto/'))?.[1] ?? ''
+  const tick = () => clock.advance(10_000)
+  return { seen, clock, files, sent, report, tick }
+}
+
+const go = (args = GOAL) => slash('token-diet-auto', args)
+const ended = (reason: 'answer' | 'aborted' | 'error' | 'refusal' = 'answer') =>
+  ({ ...turn('ok'), reason, isAborted: reason === 'aborted' }) as never
+
+test('auto mode submits continue below the threshold', async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 10))
+  await $.command.run(go())
+  await tick()
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(sent()[0]).toContain(GOAL)
+  expect(sent()[0]).toContain('approval')
+  expect(sent()[0]).toContain('finished')
+
+  // Nothing more until that turn ends.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(2)
+})
+
+test('auto mode does not drive a busy session', async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  await $.command.run(go())
+  await $.session.state({ status: 'busy' })
+  await tick()
+  expect(sent()).toEqual([])
+  await $.session.state({ status: 'idle' })
+  await tick()
+  expect(sent().length).toBe(1)
+})
+
+test('auto mode clears without asking, and a refused clear stops it with a report', async ($, on) => {
+  const { seen, sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  await tick()
+  expect(seen.asked).toEqual([])
+  expect(seen.loads).toEqual(['[]'])
+  expect(report()).toContain('clear')
+  await tick()
+  await tick()
+  expect(seen.loads.length).toBe(1)
+  expect(sent()).toEqual([])
+})
+
+test('work after the handoff write asks for it again, and two asks are the most', async ($, on) => {
+  const { seen, sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await tick()
+  expect(sent()[0]).toContain('HANDOFF.md')
+  await $.turn.complete(ended())
+  await tick()
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(2)
+  expect(seen.loads).toEqual([])
+  expect(report()).toContain('no handoff')
+})
+
+test('past the threshold in auto mode the note says end the turn, not clear', async ($, on) => {
+  autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.command.run(go())
+  await $.session.measure(measure(160_000, 10))
+  const note = notes(await $.tool.call({ tool: 'Bash', command: 'ls' }))
+  expect(note).toContain('end your turn')
+  expect(note).not.toContain('/clear')
+})
+
+test('a question is refused and parked', async ($, on) => {
+  const { seen } = autoRig(on)
+  await $.command.run(go())
+  const said = why(await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Push it?', header: 'h', options: [], multiSelect: false }] }))
+  expect(said).toContain('open')
+  expect(said).toContain('approval')
+  expect(seen.asked).toEqual([])
+})
+
+test('the 5-hour limit waits for the reset, then clears and resumes', async ($, on) => {
+  const { seen, clock, sent, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 96))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await tick()
+  await clock.set(Date.parse('2026-11-21T16:40:30Z'))
+  await tick()
+  expect(sent()).toEqual([])
+  expect(seen.loads).toEqual([])
+  await clock.advance(MIN)
+  expect(seen.loads).toEqual(['[]'])
+})
+
+test('the weekly limit stops it', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 10, 96))
+  await $.command.run(go())
+  await tick()
+  expect(sent()).toEqual([])
+  expect(report()).toContain('weekly')
+})
+
+test('a typed prompt, Esc, or off stops it', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.prompt.submit(typed('wait, I am here'))
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('you typed')
+
+  await $.command.run(go())
+  await tick()
+  await $.turn.complete(ended('aborted'))
+  await tick()
+  expect(sent().length).toBe(2)
+
+  await $.command.run(go())
+  await $.command.run(go('off'))
+  await tick()
+  expect(sent().length).toBe(2)
+})
+
+test('it waits for running agents and background commands', async ($, on) => {
+  const { seen, sent, tick } = autoRig(on)
+  seen.agents = [{ id: 'a1', status: 'waiting' }]
+  await $.command.run(go())
+  await tick()
+  expect(sent()).toEqual([])
+  seen.agents = [{ id: 'a1', status: 'completed' }]
+  await $.tool.call({ tool: 'Bash', command: 'serve', run_in_background: true })
+  await tick()
+  expect(sent()).toEqual([])
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>b1</task-id>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+})
+
+test('an API error is retried after a minute', async ($, on) => {
+  const { clock, sent, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.turn.complete(ended('error'))
+  await clock.advance(50_000)
+  expect(sent().length).toBe(1)
+  await clock.advance(20_000)
+  expect(sent().length).toBe(2)
+})
+
+test('finished stops it, and the report lists what is open and deferred', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.tool.call(record({ kind: 'open', text: 'which licence?' }))
+  await $.tool.call(record({ kind: 'deferred', text: 'publishing, until the owner says' }))
+  await $.tool.call(record({ kind: 'finished', text: 'all else is done' }))
+  await $.turn.complete(ended())
+  await tick()
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('nothing unblocked')
+  expect(report()).toContain('which licence?')
+  expect(report()).toContain('publishing, until the owner says')
+  expect(report()).toContain('cycles: 1')
+})
+
+test('a record that cannot be written stops auto mode', async ($, on) => {
+  const { sent, report, tick } = autoRig(on, /\/token-diet\/record\//)
+  await $.command.run(go())
+  await tick()
+  await $.tool.call(record({ kind: 'finished', text: 'all done' }))
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('record cannot be written')
+})
+
+test('looking around after the handoff write does not make it out of date', async ($, on) => {
+  const { seen, sent, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'ToolSearch', query: 'select:x' } as never)
+  await $.tool.call({ tool: 'Grep', pattern: 'x' } as never)
+  await $.tool.call({ tool: 'Glob', pattern: '*' } as never)
+  await $.tool.call({ tool: 'TodoWrite', todos: [] } as never)
+  await tick()
+  expect(sent()).toEqual([])
+  expect(seen.loads).toEqual(['[]'])
+})
+
+test('a wait of an hour leaves a report and keeps waiting', async ($, on) => {
+  const { seen, clock, sent, report, tick } = autoRig(on)
+  seen.agents = [{ id: 'a1', status: 'running' }]
+  await $.command.run(go())
+  await clock.advance(59 * MIN)
+  expect(report()).toBe('')
+  await clock.advance(2 * MIN)
+  expect(report()).toContain('still waiting')
+  await clock.advance(10 * MIN)
+  expect(seen.toasts.filter(t => t.includes('waiting')).length).toBe(1)
+  expect(sent()).toEqual([])
+  seen.agents = []
+  await tick()
+  expect(sent().length).toBe(1)
+})
+
+test('the band shows auto mode and its cycle', async ($, on) => {
+  autoRig(on)
+  const band = { plugin: 'token-diet', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 200, scroll: { offset: 0, bodyRows: 20 }, view: {} } } as const
+  await $.session.measure(measure(50_000, 10))
+  await $.command.run(go())
+  const view = await $.ui.mount(band)
+  expect(await view.find({ type: 'Text', text: /auto · cycle 1/ })).toBeDefined()
+  await $.command.run(go('off'))
+  expect(await view.find({ type: 'Text', text: /auto · cycle/ })).toBeUndefined()
+  await view.unmount()
+})
+
+test('auto mode refuses to start without the record', { options: { record: false } }, async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  expect(why(await $.command.run(go()))).toContain('record')
+  await tick()
+  expect(sent()).toEqual([])
 })

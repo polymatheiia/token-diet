@@ -1,7 +1,7 @@
 {
   "name": "token-diet",
-  "version": "0.6.0",
-  "description": "Keeps Claude Code sessions cheap: context and usage band with burn-rate and weekly-pace projections, escalating handoff nudges, a spawn gate for large contexts, a 95% guard that writes the handoff itself and reads other sessions' usage, a one-click clear-and-resume offer after a handoff, a usage log that measures what the limit counts and the startup size, /token-diet:slim to cut what sessions load at start (with its data attached), and Sonnet for subagents.",
+  "version": "0.7.0",
+  "description": "Keeps Claude Code sessions cheap: context and usage band with burn-rate and weekly-pace projections, escalating handoff nudges, a spawn gate for large contexts, a 95% guard that writes the handoff itself and reads other sessions' usage, a one-click clear-and-resume offer after a handoff, a record of your answers and deferred items that survives handoffs, /token-diet-auto to work unattended, a usage log that measures what the limit counts and the startup size, /token-diet:slim to cut what sessions load at start (with its data attached), and Sonnet for subagents.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "contextNudgeTokens": {
@@ -91,6 +91,18 @@
       "type": "boolean",
       "title": "Offer clear and resume",
       "description": "After a turn that wrote this session's handoff, offer to clear the conversation and resume from that file.",
+      "default": true
+    },
+    "autoMaxCycles": {
+      "type": "number",
+      "title": "Auto mode cycles",
+      "description": "The most clear-and-resume cycles /token-diet-auto runs before it stops.",
+      "default": 20
+    },
+    "record": {
+      "type": "boolean",
+      "title": "Record",
+      "description": "Keep what you said and what was put off (your typed prompts and question answers, verbatim, plus the model's deferrals) in token-diet/record/ in your Claude Code config folder, and give it to a session that resumes a handoff.",
       "default": true
     }
   },

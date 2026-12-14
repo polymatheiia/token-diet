@@ -5,7 +5,7 @@
 export const HANDOFF_DIRS = ['handoffs', 'handoff']
 /** A file name that ends in a session's 8-hex tag. */
 export const ID_SUFFIX = /-[0-9a-f]{8}\.md$/
-const SECTIONS = ['Goal', 'Done', 'In progress', 'In flight', 'Deliverables', 'Decisions', 'Next']
+const SECTIONS = ['Goal', 'Done', 'In progress', 'In flight', 'Deliverables', 'Answered', 'Deferred', 'Decisions', 'Next']
 
 export const baseName = (path: string) => (path.split('/').pop() ?? path).toLowerCase()
 
@@ -26,7 +26,9 @@ export const handoffAsk = (date: string, existing: string, recent: string[] = []
   `Then the file, with exactly these headings:\n# Handoff: <topic> (${date})\n` +
   SECTIONS.map(name => `## ${name}`).join('\n') +
   `\n\nIn flight lists everything still running or owned elsewhere (background agents, peer sessions, wakeups, ` +
-  `long commands), or "None". Deliverables holds anything the user asked for that exists only in this conversation.` +
+  `long commands), or "None". Deliverables holds anything the user asked for that exists only in this conversation. ` +
+  `Answered lists what the user has already decided or replied, so it is not asked again. Deferred lists what was ` +
+  `put off and until when; Next never lists a deferred item.` +
   // A fork is sent the conversation as of the request before the last one: the newest step is missing from it.
   (recent.length === 0
     ? ''
