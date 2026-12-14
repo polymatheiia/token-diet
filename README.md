@@ -138,10 +138,67 @@ Each step kicks in on its own. You don't have to remember anything.
 
 ---
 
+## 🗒️ The record
+
+A handoff is rewritten by the model, so answered questions get asked again and put-off items get started. The record is a second file the model can add to but not edit.
+
+| In it | Written by |
+|---|---|
+| Your typed prompts and question answers, in your words | token-diet |
+| *Deferred* items, *open* questions, *finished* | the model, with its `record` tool |
+| *Closed*: ends a deferred or open item | the model, only by citing a newer reply of yours |
+
+A session that resumes a handoff gets the record with it: deferred (do not start), open, closed, then your replies.
+
+- Stored in `token-diet/record/<id>.jsonl` inside your Claude Code config folder, never in a project.
+- It holds what you typed, up to 1000 characters per reply, plus the end of the answer you replied to. Delete the file to forget it, or set `record: false`.
+
+---
+
+## 🌙 Auto mode
+
+```
+/token-diet-auto finish the migration and its tests
+/token-diet-auto off
+```
+
+While the session is idle it sends "continue". When context passes `contextNudgeTokens`, it gets a handoff written, clears, and resumes. The goal is optional. The band shows `auto · cycle N`.
+
+**Before leaving it overnight:**
+
+- [ ] Claude Code's **auto permission mode**. A permission prompt stalls the run.
+- [ ] A machine that **does not suspend**. On Linux: `systemd-inhibit --what=sleep:idle:handle-lid-switch claude` (without `handle-lid-switch`, closing the lid still suspends).
+- [ ] The **terminal left open**. A closed terminal or a reboot ends the run.
+
+It answers no questions for you: `AskUserQuestion` is refused, and the model is told to record the question and work on something else. It is also told not to push, send, publish or delete. That is an instruction, not a block; your permission settings are the block.
+
+| It stops when | |
+|---|---|
+| Nothing unblocked is left | the model records *finished* |
+| You take over | typing a prompt, Esc during a turn, `/clear`, `/resume`, `off` |
+| It gets nowhere | 3 turns with no file written and no command run, or 2 unanswered handoff requests |
+| It reaches a cap | `autoMaxCycles`, or the weekly limit |
+| Something breaks | a refusal, 4 API errors in a row (retries after 1, 5 and 15 min), a clear or resume that fails |
+
+At the 5-hour limit it sleeps until the reset, then resumes from the handoff.
+
+On stopping it writes a report to `token-diet/auto/<date>-<id>.md` in the config folder: why it stopped, cycles, your open questions and the deferred items.
+
+<details>
+<summary>Fine print</summary>
+
+- It waits for running agents and the main session's background Bash commands, with no time limit: a background command that never ends (a dev server) stalls it, and no report is written.
+- Auto mode needs the record.
+
+</details>
+
+---
+
 ## 🧰 Commands
 
 | Command | Does |
 |---|---|
+| `/token-diet-auto [goal]` / `off` | Starts or stops [auto mode](#-auto-mode). |
 | `/token-diet-usage [days]` | Report over the last 7 days (or `days`). Shown to you only, adds nothing to context. |
 | `/token-diet:slim` | Audits what your profile loads at start against what you actually used, then proposes ranked cuts with backup + rollback. The `/context` breakdown and the 7-day usage report are attached when it loads, so there's nothing to paste. **Changes nothing until you agree.** |
 | `/token-diet:handoff` | Writes or updates the handoff (includes an *In flight* section for running agents and peer sessions). |
@@ -181,6 +238,8 @@ All in `/config`.
 | `skillBodyMaxChars` | `30000` | Skill text cap (`0` = off) |
 | `startupWarnTokens` | `35000` | Startup size shown in yellow above this (`0` = off) |
 | `resumeOffer` | `true` | Offer to clear and resume after a handoff write |
+| `record` | `true` | Keep the record of your replies and deferrals |
+| `autoMaxCycles` | `20` | Most cycles `/token-diet-auto` runs |
 
 ---
 
