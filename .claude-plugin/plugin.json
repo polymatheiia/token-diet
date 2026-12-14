@@ -93,6 +93,12 @@
       "description": "After a turn that wrote this session's handoff, offer to clear the conversation and resume from that file.",
       "default": true
     },
+    "autoMaxCycles": {
+      "type": "number",
+      "title": "Auto mode cycles",
+      "description": "The most clear-and-resume cycles /token-diet-auto runs before it stops.",
+      "default": 20
+    },
     "record": {
       "type": "boolean",
       "title": "Record",

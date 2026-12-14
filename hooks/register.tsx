@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { Limit, Snap } from '../types'
 import { baseName, brief, HANDOFF_DIRS, handoffAsk, handoffFrom, ID_SUFFIX, isHandoffPath } from './handoff'
@@ -8,8 +8,10 @@ import type { Row, Spent } from './usage'
 import { packRows } from './band'
 import type { Segment } from './band'
 import { capBlock, formatBreakdown } from './breakdown'
-import { startResume } from './resume'
-import { addEntry, formatRecord, parseRecord, renderRecord } from './record'
+import { clearThenResume } from './resume'
+import { decide, resumed, turnEnded } from './auto'
+import type { Auto } from './auto'
+import { addEntry, formatRecord, parseRecord, renderRecord, unclosed } from './record'
 import type { Entry, Rec } from './record'
 
 const snapAtom = atom({ plugin: 'token-diet', key: 'snap' } as const, null)
@@ -27,6 +29,7 @@ const autoAtom = atom({ plugin: 'token-diet', key: 'auto' } as const, null)
 const startAtom = atom({ plugin: 'token-diet', key: 'start' } as const, 0)
 const advAtom = atom({ plugin: 'token-diet', key: 'adv' } as const, 0)
 const recordAtom = atom({ plugin: 'token-diet', key: 'record' } as const, { id: '', mine: [] })
+const loopAtom = atom({ plugin: 'token-diet', key: 'loop' } as const, 0)
 
 const WINDOWS: Record<string, string> = { five_hour: '5h', seven_day: 'wk' }
 const STRONG = /\b(opus|fable)\b/i
@@ -63,6 +66,7 @@ type Options = {
   crossSession: boolean
   resumeOffer: boolean
   record: boolean
+  autoMaxCycles: number
 }
 
 // A skill text longer than max chars, cut to its first max chars plus one line saying how much went
@@ -477,6 +481,22 @@ async function startupData($: EngineInterface, warnStart: number): Promise<strin
   return capBlock(`[token-diet] Startup data\n\n${await usageReport($, 7, warnStart)}\n\n${body}`)
 }
 
+// Clears the conversation and resumes from the handoff at `path`; false when either did not happen.
+// `cleared` runs on the empty conversation, before the resume.
+async function clearAndResume($: EngineInterface, path: string, cleared: () => Promise<unknown>) {
+  return clearThenResume(
+    {
+      clear: async () => !('skip' in (await $.session.load({ messages: [] }))),
+      cleared,
+      run: args => $.command.run({ command: 'token-diet:handoff', args }),
+      sleep: ms => $.clock.sleep(ms),
+      fill: async text => (await $.prompt.fill({ text })).isFilled,
+      toast: text => $.ui.toast(text),
+    },
+    path,
+  )
+}
+
 // Asks whether to clear the conversation and resume from the handoff at `path`, and does it.
 // Resolves true when the person chose to stay (Continue here, Esc, or free text).
 async function offerResume($: EngineInterface, path: string, accepted: () => Promise<void>): Promise<boolean> {
@@ -486,24 +506,199 @@ async function offerResume($: EngineInterface, path: string, accepted: () => Pro
   } catch {}
   if (answer !== 'Clear and resume') return true
   await accepted()
-  let cleared = false
-  try {
-    cleared = !('skip' in (await $.session.load({ messages: [] })))
-  } catch {}
-  if (!cleared) {
-    $.ui.toast(`Could not clear the conversation: /clear, then /token-diet:handoff resume ${path}`)
-    return false
-  }
-  await startResume(
-    {
-      run: args => $.command.run({ command: 'token-diet:handoff', args }),
-      sleep: ms => $.clock.sleep(ms),
-      fill: async text => (await $.prompt.fill({ text })).isFilled,
-      toast: text => $.ui.toast(text),
-    },
-    path,
-  )
+  await clearAndResume($, path, async () => {})
   return false
+}
+
+const naming = (path: string) => (path.includes('<topic>') ? ' (replace <topic> with a 2-4 word slug)' : '')
+
+const TICK_MS = 10_000
+const AGENT_BUSY: readonly string[] = ['pending', 'running', 'waiting']
+
+// One run of auto mode. It lives in module variables: a clear empties session state.
+type Loop = {
+  a: Auto
+  // Names its report file.
+  id: string
+  finished: boolean
+  // A file was written or a command run since the last turn ended.
+  changed: boolean
+  // A prompt or a resume went out and its turn has not ended.
+  awaiting: boolean
+  ticking: boolean
+  retryAt: number
+  sleepUntil: number | null
+  timer: Timer
+}
+
+// What auto mode reads of the session, kept up to date whether or not it is on.
+type Watch = {
+  loop: Loop | null
+  status: string
+  // Background commands of the main loop that have not reported back.
+  bash: Set<string>
+  // Main-loop tool calls other than Read, counted as they start.
+  work: number
+  // This session's last handoff write: the file, and `work` as it was then.
+  handoff: { path: string; work: number } | null
+  // Says that the next handoff read is a resume: our own command.run skips our own hook.
+  mark: (path: string) => void
+}
+
+const rules = (goal: string) =>
+  `[token-diet auto] Auto mode is on and nobody is at the keyboard.${goal === '' ? '' : ` Goal: ${goal}.`} ` +
+  `Do not ask questions. Do not push, send, publish, delete or do anything else that needs the user's approval: ` +
+  `record it with ${RECORD_TOOL} (kind open) and carry on with work that does not depend on it. ` +
+  `Do not start deferred items. When nothing unblocked is left, record kind finished.`
+
+async function autoReport($: EngineInterface, watch: Watch, loop: Loop, why: string) {
+  let open: string[] = []
+  let deferred: string[] = []
+  let record = ''
+  try {
+    const { id } = await read($, recordAtom)
+    if (id !== '') {
+      record = await recordFile($, id)
+      const rec = await loadRecord($, record)
+      if (rec !== null) {
+        open = unclosed(rec, 'open').map(e => `- ${e.id}: ${e.text}`)
+        deferred = unclosed(rec, 'deferred').map(e => `- ${e.id}: ${e.text}`)
+      }
+    }
+  } catch {}
+  const list = (items: string[]) => (items.length === 0 ? '- none' : items.join('\n'))
+  return [
+    '# token-diet auto mode',
+    '',
+    `- stopped: ${why}`,
+    `- cycles: ${loop.a.cycle}`,
+    `- goal: ${loop.a.goal === '' ? 'none given' : loop.a.goal}`,
+    `- handoff: ${watch.handoff?.path ?? 'none written'}`,
+    `- record: ${record === '' ? 'none' : record}`,
+    '',
+    '## Questions for you',
+    list(open),
+    '',
+    '## Deferred',
+    list(deferred),
+    '',
+  ].join('\n')
+}
+
+// Turns auto mode off and leaves the account of the run. Never rejects.
+async function stopAuto($: EngineInterface, watch: Watch, why: string) {
+  const loop = watch.loop
+  if (loop === null) return
+  watch.loop = null
+  loop.timer.cancel()
+  try {
+    await update($, loopAtom, () => 0)
+  } catch {}
+  try {
+    const path = `${await configDir($)}/token-diet/auto/${ymd(await $.clock.now())}-${loop.id}.md`
+    await $.fs.write(path, await autoReport($, watch, loop, why))
+    $.ui.toast(`Auto mode stopped: ${why}. Report: ${path}`)
+    $.ui.log(`token-diet: auto mode stopped: ${why}. Report: ${path}`)
+  } catch {
+    $.ui.toast(`Auto mode stopped: ${why}. The report could not be written.`)
+  }
+}
+
+async function sendPrompt($: EngineInterface, watch: Watch, loop: Loop, text: string) {
+  if (watch.loop !== loop) return
+  loop.awaiting = true
+  await $.prompt.submit({ text })
+}
+
+async function nextCycle($: EngineInterface, watch: Watch, loop: Loop, path: string) {
+  const opened = await absolute($, path)
+  const tagged = await read($, sidAtom)
+  const record = await read($, recordAtom)
+  if (watch.loop !== loop) return
+  loop.awaiting = true
+  loop.a = resumed(loop.a)
+  watch.mark(opened)
+  const done = await clearAndResume($, path, async () => {
+    // The clear emptied session state: say again which file and record are this session's.
+    await update($, sidAtom, () => tagged)
+    await update($, recordAtom, () => record)
+    await update($, handoffAtom, () => ({ path, at: 0 }))
+    await update($, loopAtom, () => loop.a.cycle)
+    await queue($, rules(loop.a.goal))
+  })
+  if (!done && watch.loop === loop) {
+    loop.a = { ...loop.a, cycle: loop.a.cycle - 1 }
+    await stopAuto($, watch, 'the clear or the resume did not go through')
+  }
+}
+
+async function drive($: EngineInterface, watch: Watch, loop: Loop, o: Options) {
+  if (loop.awaiting) return
+  const now = await $.clock.now()
+  if (loop.sleepUntil !== null && now < loop.sleepUntil) return
+  const woke = loop.sleepUntil !== null
+  loop.sleepUntil = null
+
+  const snap = await read($, snapAtom)
+  let limits = tracked(snap?.limits ?? [])
+  if (o.crossSession !== false && limits.some(l => l.percentUsed >= o.hardLimitPercent - 5)) {
+    limits = mergeLimits([...limits, ...tracked(await otherLimits($, await read($, logPathAtom), now))], now)
+  }
+  const over = limits.filter(l => l.percentUsed >= o.hardLimitPercent && live(l, now))
+  const five = over.find(l => l.kind === 'five_hour')
+  const weekBlocked = over.some(l => l.kind === 'seven_day')
+  const held = watch.handoff?.path ?? (await read($, handoffAtom))?.path ?? ''
+  // The reset has come: start again from the handoff the limit left behind.
+  if (woke && five === undefined && !weekBlocked && !loop.finished && held !== '') return nextCycle($, watch, loop, held)
+
+  let busy = watch.bash.size > 0
+  try {
+    busy = busy || (await $.agent.list()).some(a => AGENT_BUSY.includes(a.status))
+  } catch {}
+  const tokens = snap?.tokens ?? 0
+  const step = decide(loop.a, {
+    now,
+    busy,
+    finished: loop.finished,
+    staleHandoff: watch.handoff === null || watch.handoff.work !== watch.work,
+    tokens,
+    nudge: o.contextNudgeTokens > 0 ? o.contextNudgeTokens : Infinity,
+    maxCycles: o.autoMaxCycles ?? 20,
+    fiveHourBlockedUntil: five === undefined ? null : five.resetsAt === undefined ? now + 15 * MIN : Date.parse(five.resetsAt),
+    weekBlocked,
+  })
+  // Stopped or started again while this step was being decided.
+  if (watch.loop !== loop) return
+  if (step.do === 'stop') return stopAuto($, watch, step.why)
+  if (step.do === 'sleep') {
+    loop.sleepUntil = step.until
+    return
+  }
+  if (step.do === 'wait' || now < loop.retryAt) return
+  if (step.do === 'resume') return nextCycle($, watch, loop, held)
+  if (step.do === 'continue') return sendPrompt($, watch, loop, `${rules(loop.a.goal)} Continue the work.`)
+  loop.a = { ...loop.a, handoffAsks: loop.a.handoffAsks + 1 }
+  const path = await target($, o.handoffFile)
+  return sendPrompt(
+    $,
+    watch,
+    loop,
+    `${rules(loop.a.goal)} Context is ~${k(tokens)} tokens: update ${path}${naming(path)} (Done / In progress / ` +
+      `In flight / Decisions / Next) with Write or Edit as your last tool call, then end your turn.`,
+  )
+}
+
+async function tick($: EngineInterface, watch: Watch, o: Options) {
+  const loop = watch.loop
+  if (loop === null || loop.ticking || watch.status !== 'idle') return
+  loop.ticking = true
+  try {
+    await drive($, watch, loop, o)
+  } catch (err) {
+    if (watch.loop === loop) await stopAuto($, watch, `it failed: ${String(err)}`)
+  } finally {
+    loop.ticking = false
+  }
 }
 
 export const register: Register = (on, options) => {
@@ -523,7 +718,6 @@ export const register: Register = (on, options) => {
   let others: { at: number; limits: Limit[] } = { at: 0, limits: [] }
   // The main loop's last few tool calls, one line each: what a fork cannot see yet.
   const recent: string[] = []
-  const naming = (path: string) => (path.includes('<topic>') ? ' (replace <topic> with a 2-4 word slug)' : '')
   // One-click resume: the handoff this turn wrote, offered when the session goes idle, and the
   // context size at the last "Continue here" (the next offer needs FRESH_TOKENS more, or a smaller
   // context: a new conversation).
@@ -531,9 +725,19 @@ export const register: Register = (on, options) => {
   let declinedAt: number | null = null
   // True while that dialog is open: its AskUserQuestion call is not the model's and passes untouched.
   let asking = false
-  // Main-loop tool calls other than Read, counted as they start: a handoff write arms the offer only
-  // if none started while it ran (a parallel call's work is not in the handoff either).
-  let laterWork = 0
+  // watch.work arms the offer only for a handoff write during which no other main-loop call started
+  // (a parallel call's work is not in the handoff either).
+  const watch: Watch = {
+    loop: null,
+    status: 'idle',
+    bash: new Set(),
+    work: 0,
+    handoff: null,
+    mark: path => {
+      lastAnswer = ''
+      resume = { path, seen: new Set() }
+    },
+  }
   const keepRecord = o.record !== false
   // The end of the main loop's last answer: what the next typed reply answers.
   let lastAnswer = ''
@@ -555,6 +759,11 @@ export const register: Register = (on, options) => {
       name: 'token-diet-usage',
       description: 'What the usage log says about how the 5-hour limit counts cache reads',
       argumentHint: '[days]',
+    })
+    await $.command.register({
+      name: 'token-diet-auto',
+      description: 'Work unattended: hand off, clear and resume until nothing unblocked is left',
+      argumentHint: '[goal] | off',
     })
     if (keepRecord) {
       try {
@@ -586,6 +795,15 @@ export const register: Register = (on, options) => {
       if (e.agentId === undefined) {
         lastAnswer = e.answer
         resume = null
+        const loop = watch.loop
+        if (loop !== null) {
+          loop.awaiting = false
+          const ended = turnEnded(loop.a, { reason: e.reason, changed: loop.changed })
+          loop.a = ended.auto
+          loop.changed = false
+          if (ended.stop !== undefined) await stopAuto($, watch, ended.stop)
+          else if (ended.retryMs !== undefined) loop.retryAt = (await $.clock.now()) + ended.retryMs
+        }
       }
       return next(e)
     }).catch(($, e, next) => next(e))
@@ -593,6 +811,8 @@ export const register: Register = (on, options) => {
     on('command.run', async ($, e, next) => {
       // After a clear the next typed line answers nothing from before it.
       if (e.command === 'clear') lastAnswer = ''
+      // The person moved the session somewhere else: auto mode does not follow.
+      if (e.command === 'clear' || e.command === 'resume') await stopAuto($, watch, `you ran /${e.command}`)
       if (/(^|:)handoff$/.test(e.command)) {
         const path = resumePath(e.args)
         if (path !== null) resume = { path: path === '' ? '' : await absolute($, path), seen: new Set() }
@@ -600,6 +820,36 @@ export const register: Register = (on, options) => {
       return next(e)
     }).catch(($, e, next) => next(e))
   }
+
+  on('command.run', { command: 'token-diet-auto' }, async ($, e) => {
+    const goal = e.args.trim()
+    const say = (text: string) => ({ text, isTextDisplayOnly: true })
+    if (goal === 'off') {
+      if (watch.loop === null) return say('Auto mode is not on.')
+      await stopAuto($, watch, 'you turned it off')
+      return say('Auto mode is off.')
+    }
+    if (!keepRecord) return say('Auto mode needs the record: set the record option to true.')
+    if (watch.loop !== null) await stopAuto($, watch, 'it was started again')
+    const bytes = crypto.getRandomValues(new Uint8Array(4))
+    watch.status = 'idle'
+    watch.loop = {
+      a: { goal, cycle: 1, idleTurns: 0, errors: 0, handoffAsks: 0 },
+      id: Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(''),
+      finished: false,
+      changed: false,
+      awaiting: false,
+      ticking: false,
+      retryAt: 0,
+      sleepUntil: null,
+      timer: $.clock.every(TICK_MS, () => void tick($, watch, o)),
+    }
+    await update($, loopAtom, () => 1)
+    return say(
+      'Auto mode is on. It starts when the session has been idle a few seconds. Typing a prompt, Esc or ' +
+        '/token-diet-auto off stops it. It needs auto permission mode and a machine that does not suspend.',
+    )
+  })
 
   // Shown to the person only: the report costs no context.
   on('command.run', { command: 'token-diet-usage' }, async ($, e) => {
@@ -661,7 +911,14 @@ export const register: Register = (on, options) => {
     if (step >= 1 && step > prevStep) {
       await update($, ctxStepAtom, () => step)
       const path = await target($, o.handoffFile)
-      if (step === 1) {
+      if (watch.loop !== null) {
+        await queue(
+          $,
+          `[token-diet] Context is now ~${k(tokens)} tokens. Finish the step in hand, start nothing new, update ` +
+            `${path}${naming(path)} with Write or Edit as your last tool call, then end your turn: auto mode ` +
+            `starts the next cycle by itself.`,
+        )
+      } else if (step === 1) {
         $.ui.toast(`Context ${k(tokens)}: good moment for /token-diet:handoff, then /clear`)
         await queue(
           $,
@@ -746,6 +1003,9 @@ export const register: Register = (on, options) => {
   // the hard limit, where the resumed session would be blocked the same way.
   on('session.state', async ($, e, next) => {
     const r = await next(e)
+    watch.status = e.status
+    // No dialog while auto mode runs: it clears by itself.
+    if (watch.loop !== null) offer = null
     if (e.status !== 'idle' || offer === null) return r
     const path = offer
     offer = null
@@ -755,10 +1015,7 @@ export const register: Register = (on, options) => {
     asking = true
     try {
       // The resume this runs skips this plugin's own command.run hook: mark it here.
-      const mark = async () => {
-        lastAnswer = ''
-        resume = { path: await absolute($, path), seen: new Set() }
-      }
+      const mark = async () => watch.mark(await absolute($, path))
       if (await offerResume($, path, mark)) declinedAt = snap?.tokens ?? 0
     } finally {
       asking = false
@@ -767,7 +1024,12 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
+    // A background command reported back: it is no longer running.
+    if (e.origin?.kind === 'task-notification') {
+      for (const found of e.text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) watch.bash.delete(found[1] as string)
+    }
     if (e.command || e.isMeta) return next(e)
+    if (e.origin?.kind === 'composer' || e.origin?.kind === 'bridge') await stopAuto($, watch, 'you typed a prompt')
     // Only the person's own typing decides whether Opus/Fable subagents were asked for.
     if (e.origin?.kind === 'composer') {
       lastPrompt = e.text
@@ -807,6 +1069,13 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     if (asking && e.tool === 'AskUserQuestion') return next(e)
+    if (watch.loop !== null && e.tool === 'AskUserQuestion') {
+      return {
+        deny:
+          `[token-diet auto] Nobody is at the keyboard. Record the question with ${RECORD_TOOL} (kind open) and carry ` +
+          `on with work that does not depend on it. The same applies to anything that needs the user's approval.`,
+      }
+    }
     const main = e.agentId === undefined
     // The record tool is answered here, ahead of the guard and the permission check.
     if (keepRecord && (e.tool as string) === RECORD_TOOL) {
@@ -819,7 +1088,10 @@ export const register: Register = (on, options) => {
       if (typeof input.closes === 'string') entry.closes = input.closes
       if (typeof input.cites === 'string') entry.cites = input.cites
       const wrote = await appendRecord($, entry)
-      if ('id' in wrote) return { result: `Recorded ${wrote.id}.` } as never
+      if ('id' in wrote) {
+        if (input.kind === 'finished' && watch.loop !== null) watch.loop.finished = true
+        return { result: `Recorded ${wrote.id}.` } as never
+      }
       const hint = input.kind === 'closed' ? ` Latest replies: ${(await recentReplies($)) || 'none'}.` : ''
       return { deny: `[token-diet] Not recorded: ${wrote.error}.${hint}` }
     }
@@ -835,10 +1107,10 @@ export const register: Register = (on, options) => {
       // Work after the handoff write is not in the handoff: clearing now would lose it.
       if (e.tool !== 'Read') {
         offer = null
-        laterWork += 1
+        watch.work += 1
       }
     }
-    const mark = laterWork
+    const mark = watch.work
 
     // Hard guard: at the hard limit only the handoff file may be read or written.
     let limits = tracked(snap?.limits ?? [])
@@ -916,7 +1188,18 @@ export const register: Register = (on, options) => {
     }
 
     const ran = await next(input)
-    if (ran.deny !== undefined || ran.isError === true) return ran
+    if (ran.deny !== undefined) return ran
+    // A command that failed still ran: it counts as work for auto mode's idle check.
+    if (watch.loop !== null && (WRITES.has(e.tool) || e.tool === 'NotebookEdit' || e.tool === 'Bash')) watch.loop.changed = true
+    if (ran.isError === true) return ran
+    if (main && e.tool === 'Bash') {
+      const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
+      if (id !== undefined) watch.bash.add(id)
+    }
+    if (main && (e.tool as string) === 'TaskStop') {
+      const stopped = e as unknown as { task_id?: string; shell_id?: string }
+      watch.bash.delete(stopped.task_id ?? stopped.shell_id ?? '')
+    }
 
     const extra: string[] = []
     if (main && keepRecord) {
@@ -964,12 +1247,13 @@ export const register: Register = (on, options) => {
         const wrote = WRITES.has(e.tool)
         await update($, handoffAtom, held => ({ path, at: wrote ? (snap?.tokens ?? 0) : (held?.at ?? 0) }))
         if (keepRecord) await bind($, path)
+        if (wrote) watch.handoff = { path, work: mark }
         const tokens = snap?.tokens ?? 0
         // Not for a conversation that has grown less than FRESH_TOKENS since the start (a resumed one
         // updating its file): clearing it saves little.
         const grown = tokens - (await read($, startAtom)) > FRESH_TOKENS
         const fresh = declinedAt === null || tokens < declinedAt || tokens - declinedAt > FRESH_TOKENS
-        if (wrote && o.resumeOffer !== false && grown && fresh && laterWork === mark) offer = path
+        if (wrote && watch.loop === null && o.resumeOffer !== false && grown && fresh && watch.work === mark) offer = path
       } else if (resuming && e.tool === 'Read' && path !== '' && ID_SUFFIX.test(path.toLowerCase()) && isHandoffPath(path, o.handoffFile)) {
         // Resuming another session's handoff: continue in that file. Reading one outside the
         // handoff skill (an orchestrator checking a peer) adopts nothing.
@@ -993,6 +1277,8 @@ export const register: Register = (on, options) => {
     const { Box, Text } = $.ui.resolve(e)
     const now = await $.clock.now()
     const eta = await read($, etaAtom)
+    // Read so that the band redraws when auto mode starts, stops or begins a cycle.
+    await read($, loopAtom)
 
     const tokens = snap.tokens ?? 0
     const startTokens = await read($, startAtom)
@@ -1006,6 +1292,7 @@ export const register: Register = (on, options) => {
 
     // A segment with no colour is drawn dim.
     const segments: Segment[] = [{ text: `ctx ${snap.tokens === undefined ? '–' : k(tokens)}/${k(snap.window)}`, color: ctxColor }]
+    if (watch.loop !== null) segments.push({ text: `auto · cycle ${watch.loop.a.cycle}`, color: 'yellow' })
     if (startTokens > 0) segments.push({ text: `start ${k(startTokens)}`, color: startOver ? 'yellow' : undefined })
     for (const l of tracked(snap.limits).filter(l => live(l, now))) {
       // The week is over pace when it would pass 100% before its reset.

@@ -11,6 +11,8 @@ declare module 'claude-code' {
   interface PluginState {
     'token-diet': {
       snap: Snap | null
+      /** Auto mode's cycle for the band; 0 while it is off. */
+      loop: number
       notes: string[]
       ctxStep: number
       softFired: string[]

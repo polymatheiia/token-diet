@@ -50,9 +50,15 @@ export const addEntry = (rec: Rec, entry: Omit<Entry, 'id'>): { rec: Rec; id: st
   return { rec: { transcripts: rec.transcripts, entries: [...rec.entries, made] }, id }
 }
 
+// The entries of one kind that nothing has closed.
+export const unclosed = (rec: Rec, kind: Kind) => {
+  const closed = new Set(rec.entries.filter(e => e.kind === 'closed').map(e => e.closes))
+  return rec.entries.filter(e => e.kind === kind && !closed.has(e.id))
+}
+
 export const renderRecord = (rec: Rec, path: string, max = 12_000) => {
   const closedBy = new Map(rec.entries.filter(e => e.kind === 'closed').map(e => [e.closes ?? '', e]))
-  const live = (kind: Kind) => rec.entries.filter(e => e.kind === kind && !closedBy.has(e.id)).map(e => `${e.id}: ${e.text}`)
+  const live = (kind: Kind) => unclosed(rec, kind).map(e => `${e.id}: ${e.text}`)
   const closed = rec.entries
     .filter(e => closedBy.has(e.id))
     .map(e => {

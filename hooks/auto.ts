@@ -41,6 +41,9 @@ export const decide = (a: Auto, f: Facts): Step => {
   return { do: 'handoff' }
 }
 
+// After a clear and resume: the next cycle, with its counters fresh.
+export const resumed = (a: Auto): Auto => ({ ...a, cycle: a.cycle + 1, idleTurns: 0, errors: 0, handoffAsks: 0 })
+
 export const turnEnded = (
   a: Auto,
   t: { reason: 'answer' | 'aborted' | 'refusal' | 'error'; changed: boolean },

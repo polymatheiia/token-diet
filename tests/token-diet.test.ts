@@ -4,7 +4,7 @@ import type { TestBody } from 'claude-code/testing'
 import { packRows } from '../hooks/band'
 import { SLIM_BLOCK_MAX } from '../hooks/breakdown'
 import { parseRecord } from '../hooks/record'
-import { startResume } from '../hooks/resume'
+import { clearThenResume, startResume } from '../hooks/resume'
 
 const T0 = Date.parse('2026-11-21T12:00:00Z')
 const MIN = 60_000
@@ -1298,4 +1298,259 @@ test('the one-click clear and resume brings the record too', async ($, on) => {
   await $.session.state({ status: 'idle' })
 
   expect(notes(await $.tool.call({ tool: 'Read', file_path: HANDOFF }))).toContain('in memory only')
+})
+
+test('after a clear the session is marked, then resumed', async () => {
+  const { seen, io } = resumeIO(() => true)
+  const order: string[] = []
+  const done = await clearThenResume(
+    {
+      ...io,
+      run: async args => (order.push('run'), io.run(args)),
+      clear: async () => (order.push('clear'), true),
+      cleared: async () => void order.push('mark'),
+    },
+    HANDOFF,
+  )
+  expect(done).toBe(true)
+  expect(order).toEqual(['clear', 'mark', 'run'])
+  expect(seen.runs).toEqual([`resume ${HANDOFF}`])
+})
+
+test('a refused clear runs nothing, and a resume that never starts is reported', async () => {
+  for (const clear of [async () => false, async () => Promise.reject(new Error('on hold'))]) {
+    const { seen, io } = resumeIO(() => true)
+    expect(await clearThenResume({ ...io, clear, cleared: async () => {} }, HANDOFF)).toBe(false)
+    expect(seen.runs).toEqual([])
+  }
+  const { io } = resumeIO(() => false)
+  expect(await clearThenResume({ ...io, clear: async () => true, cleared: async () => {} }, HANDOFF)).toBe(false)
+})
+
+// Auto mode. The engine beneath: what was submitted and cleared, and a config folder in memory.
+const GOAL = 'finish the parser'
+const autoRig = (on: Parameters<TestBody>[1]) => {
+  const seen = { asked: [] as string[], submits: [] as string[], loads: [] as string[], toasts: [] as string[], agents: [] as { id: string; status: string }[] }
+  const clock = mock.clock(on, { now: T0 })
+  const files = disk(on)
+  const kept = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => (kept.set(e.key, e.value), { value: undefined }))
+  on('session.info', () => ({ value: { transcriptPath: '/t/s.jsonl' } as never }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('session.load', (_, e) => (seen.loads.push(JSON.stringify(e.messages)), { skip: 'on hold' }))
+  on('agent.list', () => ({ value: seen.agents as never }))
+  on('ui.toast', (_, e) => (seen.toasts.push(e.text), { value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => (seen.submits.push(e.text), { text: e.text, context: e.context }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('command.run', () => ({}))
+  on('tool.call', (_, e) => {
+    if (e.tool === 'AskUserQuestion') {
+      seen.asked.push(e.questions[0]?.question ?? '')
+      return { result: { questions: e.questions, answers: {} } }
+    }
+    return { result: e.tool === 'Bash' && e.command === 'serve' ? { backgroundTaskId: 'b1' } : {} }
+  })
+  // The prompts auto mode sent, not the ones the test typed.
+  const sent = () => seen.submits.filter(t => t.startsWith('[token-diet auto]'))
+  const report = () => Object.entries(files).find(([path]) => path.startsWith('/cfg/token-diet/auto/'))?.[1] ?? ''
+  const tick = () => clock.advance(10_000)
+  return { seen, clock, files, sent, report, tick }
+}
+
+const go = (args = GOAL) => slash('token-diet-auto', args)
+const ended = (reason: 'answer' | 'aborted' | 'error' | 'refusal' = 'answer') =>
+  ({ ...turn('ok'), reason, isAborted: reason === 'aborted' }) as never
+
+test('auto mode submits continue below the threshold', async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 10))
+  await $.command.run(go())
+  await tick()
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(sent()[0]).toContain(GOAL)
+  expect(sent()[0]).toContain('approval')
+  expect(sent()[0]).toContain('finished')
+
+  // Nothing more until that turn ends.
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(2)
+})
+
+test('auto mode does not drive a busy session', async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  await $.command.run(go())
+  await $.session.state({ status: 'busy' })
+  await tick()
+  expect(sent()).toEqual([])
+  await $.session.state({ status: 'idle' })
+  await tick()
+  expect(sent().length).toBe(1)
+})
+
+test('auto mode clears without asking, and a refused clear stops it with a report', async ($, on) => {
+  const { seen, sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.session.state({ status: 'idle' })
+  await tick()
+  expect(seen.asked).toEqual([])
+  expect(seen.loads).toEqual(['[]'])
+  expect(report()).toContain('clear')
+  await tick()
+  await tick()
+  expect(seen.loads.length).toBe(1)
+  expect(sent()).toEqual([])
+})
+
+test('work after the handoff write asks for it again, and two asks are the most', async ($, on) => {
+  const { seen, sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.session.measure(measure(160_000, 10))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await tick()
+  expect(sent()[0]).toContain('HANDOFF.md')
+  await $.turn.complete(ended())
+  await tick()
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(2)
+  expect(seen.loads).toEqual([])
+  expect(report()).toContain('no handoff')
+})
+
+test('past the threshold in auto mode the note says end the turn, not clear', async ($, on) => {
+  autoRig(on)
+  await $.session.measure(measure(25_000, 10))
+  await $.command.run(go())
+  await $.session.measure(measure(160_000, 10))
+  const note = notes(await $.tool.call({ tool: 'Bash', command: 'ls' }))
+  expect(note).toContain('end your turn')
+  expect(note).not.toContain('/clear')
+})
+
+test('a question is refused and parked', async ($, on) => {
+  const { seen } = autoRig(on)
+  await $.command.run(go())
+  const said = why(await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Push it?', header: 'h', options: [], multiSelect: false }] }))
+  expect(said).toContain('open')
+  expect(said).toContain('approval')
+  expect(seen.asked).toEqual([])
+})
+
+test('the 5-hour limit waits for the reset, then clears and resumes', async ($, on) => {
+  const { seen, clock, sent, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 96))
+  await $.command.run(go())
+  await $.tool.call(writeHandoff())
+  await tick()
+  await clock.set(Date.parse('2026-11-21T16:40:30Z'))
+  await tick()
+  expect(sent()).toEqual([])
+  expect(seen.loads).toEqual([])
+  await clock.advance(MIN)
+  expect(seen.loads).toEqual(['[]'])
+})
+
+test('the weekly limit stops it', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.session.measure(measure(50_000, 10, 96))
+  await $.command.run(go())
+  await tick()
+  expect(sent()).toEqual([])
+  expect(report()).toContain('weekly')
+})
+
+test('a typed prompt, Esc, or off stops it', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.prompt.submit(typed('wait, I am here'))
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('you typed')
+
+  await $.command.run(go())
+  await tick()
+  await $.turn.complete(ended('aborted'))
+  await tick()
+  expect(sent().length).toBe(2)
+
+  await $.command.run(go())
+  await $.command.run(go('off'))
+  await tick()
+  expect(sent().length).toBe(2)
+})
+
+test('it waits for running agents and background commands', async ($, on) => {
+  const { seen, sent, tick } = autoRig(on)
+  seen.agents = [{ id: 'a1', status: 'waiting' }]
+  await $.command.run(go())
+  await tick()
+  expect(sent()).toEqual([])
+  seen.agents = [{ id: 'a1', status: 'completed' }]
+  await $.tool.call({ tool: 'Bash', command: 'serve', run_in_background: true })
+  await tick()
+  expect(sent()).toEqual([])
+  await $.prompt.submit({ text: '<task-notification>\n<task-id>b1</task-id>\n</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await $.turn.complete(ended())
+  await tick()
+  expect(sent().length).toBe(1)
+})
+
+test('an API error is retried after a minute', async ($, on) => {
+  const { clock, sent, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.turn.complete(ended('error'))
+  await clock.advance(50_000)
+  expect(sent().length).toBe(1)
+  await clock.advance(20_000)
+  expect(sent().length).toBe(2)
+})
+
+test('finished stops it, and the report lists what is open and deferred', async ($, on) => {
+  const { sent, report, tick } = autoRig(on)
+  await $.command.run(go())
+  await tick()
+  await $.tool.call(record({ kind: 'open', text: 'which licence?' }))
+  await $.tool.call(record({ kind: 'deferred', text: 'publishing, until the owner says' }))
+  await $.tool.call(record({ kind: 'finished', text: 'all else is done' }))
+  await $.turn.complete(ended())
+  await tick()
+  await tick()
+  expect(sent().length).toBe(1)
+  expect(report()).toContain('nothing unblocked')
+  expect(report()).toContain('which licence?')
+  expect(report()).toContain('publishing, until the owner says')
+  expect(report()).toContain('cycles: 1')
+})
+
+test('the band shows auto mode and its cycle', async ($, on) => {
+  autoRig(on)
+  const band = { plugin: 'token-diet', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 200, scroll: { offset: 0, bodyRows: 20 }, view: {} } } as const
+  await $.session.measure(measure(50_000, 10))
+  await $.command.run(go())
+  const view = await $.ui.mount(band)
+  expect(await view.find({ type: 'Text', text: /auto · cycle 1/ })).toBeDefined()
+  await $.command.run(go('off'))
+  expect(await view.find({ type: 'Text', text: /auto · cycle/ })).toBeUndefined()
+  await view.unmount()
+})
+
+test('auto mode refuses to start without the record', { options: { record: false } }, async ($, on) => {
+  const { sent, tick } = autoRig(on)
+  expect(why(await $.command.run(go()))).toContain('record')
+  await tick()
+  expect(sent()).toEqual([])
 })

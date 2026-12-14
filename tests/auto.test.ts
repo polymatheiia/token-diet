@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { decide, turnEnded } from '../hooks/auto'
+import { decide, resumed, turnEnded } from '../hooks/auto'
 
 const a = { goal: '', cycle: 1, idleTurns: 0, errors: 0, handoffAsks: 0 }
 const f = { now: 0, busy: false, finished: false, staleHandoff: false, tokens: 50_000, nudge: 150_000, maxCycles: 20, fiveHourBlockedUntil: null, weekBlocked: false }
@@ -27,4 +27,8 @@ test('API errors back off then stop; refusal and abort stop', async () => {
   expect(end(0, 'aborted').stop).toBeDefined()
   expect(turnEnded({ ...a, idleTurns: 2 }, { reason: 'answer', changed: false }).auto.idleTurns).toBe(3)
   expect(turnEnded({ ...a, idleTurns: 2, errors: 2 }, { reason: 'answer', changed: true }).auto).toMatchObject({ idleTurns: 0, errors: 0 })
+})
+
+test('a resume starts the next cycle with fresh counters', async () => {
+  expect(resumed({ ...a, goal: 'g', idleTurns: 2, errors: 1, handoffAsks: 2 })).toEqual({ goal: 'g', cycle: 2, idleTurns: 0, errors: 0, handoffAsks: 0 })
 })
